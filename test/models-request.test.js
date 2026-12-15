@@ -1,0 +1,98 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { discoverModels, legacyCatalog, resolveRoute, richCatalog } from '../src/models.js';
+import { buildRunRequest, normalizeCallId, orderedHistory } from '../src/request.js';
+import { FrameDecoder, classifyEndStream, frame } from '../src/wire.js';
+import { create, fromBinary, toBinary } from '../src/vendor/protobuf.js';
+import * as proto from '../src/vendor/cursor-proto.js';
+import { options } from './helpers.js';
+
+const variant = (values, extra = {}) => ({ parameterValues: Object.entries(values).map(([id, value]) => ({ id, value })), ...extra });
+
+test('rich catalog collapses reasoning variants into efforts and keeps lanes separate', () => {
+  const models = richCatalog({ models: [
+    { name: 'gpt-5', clientDisplayName: 'GPT-5', supportsAgent: true, contextTokenLimit: 272000, contextTokenLimitForMaxMode: 1000000, parameterDefinitions: [], variants: [
+      variant({ reasoning: 'low' }), variant({ reasoning: 'high' }, { isDefaultNonMaxConfig: true, legacySlug: 'gpt-5-high' }),
+      variant({ reasoning: 'high', fast: 'true' }), variant({ reasoning: 'high' }, { isMaxMode: true }),
+    ] },
+    { name: 'secret', isHidden: true, variants: [] },
+    { name: 'retained', requiresDataRetention: true, variants: [] },
+    { name: 'plain', supportsAgent: true, variants: [] },
+  ] }, { modelId: 'gpt-5-high' });
+  const byId = Object.fromEntries(models.map(model => [model.id, model]));
+  assert.deepEqual(Object.keys(byId).sort(), ['gpt-5', 'gpt-5-fast', 'gpt-5-max-mode', 'plain']);
+  assert.deepEqual(byId['gpt-5'].efforts, ['low', 'high']);
+  assert.equal(byId['gpt-5'].defaultEffort, 'high');
+  assert.equal(byId['gpt-5'].isDefault, true);
+  assert.equal(byId['gpt-5'].contextWindow, 272000);
+  assert.equal(byId['gpt-5-max-mode'].contextWindow, 1000000);
+  assert.equal(byId['gpt-5-max-mode'].routes.high.maxMode, true);
+  assert.deepEqual(resolveRoute(byId['gpt-5'], undefined).detailsId, 'gpt-5-high');
+  assert.deepEqual(resolveRoute(byId['gpt-5'], 'low').parameters, [{ id: 'reasoning', value: 'low' }]);
+  assert.throws(() => resolveRoute(byId['gpt-5'], 'max'), { code: 'UNSUPPORTED_REASONING_EFFORT' });
+  assert.deepEqual(resolveRoute(byId.plain).parameters, []);
+});
+
+test('discovery: AvailableModels authoritative, 404 falls back to usable models, transient failure returns null', async () => {
+  const encode = (schema, value) => toBinary(schema, create(schema, value));
+  const responder = map => async url => {
+    const path = new URL(url).pathname; const entry = map[path];
+    if (typeof entry === 'number') return { status: entry, ok: false, arrayBuffer: async () => new ArrayBuffer(0) };
+    return { status: 200, ok: true, arrayBuffer: async () => entry.buffer.slice(entry.byteOffset, entry.byteOffset + entry.byteLength) };
+  };
+  const usable = encode(proto.GetUsableModelsResponseSchema, { models: [create(proto.ModelDetailsSchema, { modelId: 'claude-4', displayName: 'Claude 4' }), create(proto.ModelDetailsSchema, { modelId: 'gpt-5-high' })] });
+  const defaults = encode(proto.GetDefaultModelForCliResponseSchema, { model: create(proto.ModelDetailsSchema, { modelId: 'claude-4' }) });
+  const available = encode(proto.AvailableModelsResponseSchema, { models: [create(proto.AvailableModelsResponse_ModelDetailsSchema, {
+    name: 'gpt-5', supportsAgent: true, legacySlugs: ['gpt-5-high'], variants: [create(proto.AvailableModelsResponse_ModelVariantConfigSchema, { parameterValues: [create(proto.ModelParameterValueSchema, { id: 'reasoning', value: 'high' })] })],
+  })] });
+  const paths = { usable: '/agent.v1.AgentService/GetUsableModels', available: '/aiserver.v1.AiService/AvailableModels', defaults: '/agent.v1.AgentService/GetDefaultModelForCli' };
+  const rich = await discoverModels(options, 't', { fetchImpl: responder({ [paths.usable]: usable, [paths.available]: available, [paths.defaults]: defaults }) });
+  assert.deepEqual(rich.map(model => model.id), ['claude-4', 'gpt-5'], 'usable-only slug retained, represented slug folded, default first');
+  const legacy = await discoverModels(options, 't', { fetchImpl: responder({ [paths.usable]: usable, [paths.available]: 404, [paths.defaults]: defaults }) });
+  assert.deepEqual(legacy.map(model => model.id), ['claude-4', 'gpt-5-high']);
+  assert.equal(await discoverModels(options, 't', { fetchImpl: responder({ [paths.usable]: usable, [paths.available]: 503, [paths.defaults]: defaults }) }), null);
+  await assert.rejects(discoverModels(options, 't', { fetchImpl: responder({ [paths.usable]: 401, [paths.available]: 401, [paths.defaults]: 401 }) }), { code: 'INVALID_CREDENTIAL' });
+  assert.deepEqual(legacyCatalog(undefined), []);
+});
+
+test('run request carries the prompt as the action and history as Cursor turns and root prompt blobs', () => {
+  const messages = [
+    { role: 'system', content: [{ type: 'text', text: 'SYS' }] },
+    { role: 'user', content: [{ type: 'text', text: 'first' }] },
+    { role: 'assistant', content: [{ type: 'reasoning', text: 'r' }, { type: 'text', text: 'calling' }, { type: 'tool-call', id: 'c|1', name: 'grep', arguments: '{"q":"x"}' }] },
+    { role: 'tool', toolCallId: 'c|1', content: [{ type: 'text', text: 'hit' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'found' }] },
+    { role: 'user', content: [{ type: 'text', text: 'second' }] },
+    { role: 'developer', content: [{ type: 'text', text: 'ctx' }], source: { kind: 'runtime' } },
+  ];
+  const route = { modelId: 'm', detailsId: 'm-high', parameters: [{ id: 'reasoning', value: 'high' }], maxMode: false };
+  const { runRequest, blobs, rules } = buildRunRequest({ messages, tools: [{ name: 'grep', description: 'search', parameters: { type: 'object' } }] }, route, { conversationId: 'conv' });
+  const wire = fromBinary(proto.AgentRunRequestSchema, toBinary(proto.AgentRunRequestSchema, runRequest));
+  assert.equal(wire.conversationId, 'conv');
+  assert.equal(wire.action.action.value.userMessage.text, 'second');
+  assert.equal(wire.conversationState.turns.length, 1, 'developer context never opens a Cursor turn');
+  const root = wire.conversationState.rootPromptMessagesJson.map(id => JSON.parse(Buffer.from(blobs.get(Buffer.from(id).toString('hex'))).toString()));
+  assert.deepEqual(root[0], { role: 'system', content: 'SYS' });
+  assert.match(root[1].content, /^<rules>/u);
+  const call = root.find(entry => entry.role === 'assistant' && entry.content.some(part => part.type === 'tool-call')).content.find(part => part.type === 'tool-call');
+  assert.ok(JSON.stringify(root).includes('ctx'), 'developer context still reaches the root prompt');
+  assert.match(normalizeCallId('c|1'), /^c_1_[0-9a-f]{16}$/u);
+  assert.deepEqual(call, { type: 'tool-call', toolCallId: normalizeCallId('c|1'), toolName: 'CallDynamicTool', args: { namespace: 'dsh', toolName: 'grep', arguments: { q: 'x' } } });
+  assert.equal(root.find(entry => entry.role === 'tool').content[0].result, 'hit');
+  assert.ok(!JSON.stringify(root).includes('"reasoning"'), 'foreign reasoning is not replayed');
+  assert.equal(rules.length, 2);
+  assert.deepEqual(orderedHistory(messages).prompt.content[0].text, 'second');
+});
+
+test('frame decoder handles split frames and rejects oversize or compressed frames', () => {
+  const decoder = new FrameDecoder(1024);
+  const bytes = Buffer.concat([frame(Buffer.from('abc')), frame(Buffer.from('de'), 2)]);
+  const out = [...decoder.push(bytes.subarray(0, 4)), ...decoder.push(bytes.subarray(4, 9)), ...decoder.push(bytes.subarray(9))];
+  assert.deepEqual(out.map(item => [item.flags, Buffer.from(item.payload).toString()]), [[0, 'abc'], [2, 'de']]);
+  assert.throws(() => [...new FrameDecoder(2).push(frame(Buffer.from('abc')))], { code: 'INVALID_RESPONSE' });
+  assert.throws(() => [...new FrameDecoder(10).push(frame(Buffer.from('a'), 1))], { code: 'INVALID_RESPONSE' });
+  assert.equal(classifyEndStream(Buffer.from('{}')), undefined);
+  assert.equal(classifyEndStream(Buffer.from(JSON.stringify({ error: { code: 'unauthenticated', message: 'no' } }))).code, 'INVALID_CREDENTIAL');
+  assert.equal(classifyEndStream(Buffer.from(JSON.stringify({ error: { code: 'unauthenticated', message: 'no' } }))).reauth, true);
+  assert.equal(classifyEndStream(Buffer.from(JSON.stringify({ error: { code: 'permission_denied', message: 'no' } }))).code, 'AUTH');
+});

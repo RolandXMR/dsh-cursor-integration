@@ -1,0 +1,20 @@
+{
+  "meta": {
+    "title": "Cursor",
+    "description": "Use your Cursor subscription in DSH. Sign in with Cursor in your browser; the models your account can use appear in the normal model selector, with Cursor's reasoning levels as DSH efforts. Cursor's own file, shell and web tools are disabled: every tool call is executed by DSH with its approvals and recorded in the session. Tokens are stored as a DSH credential, never in configuration. Text-only; image attachments are not sent. Uses Cursor's private agent protocol, which may change without notice."
+  },
+  "config": {
+    "apiBaseURL": "Cursor API origin",
+    "clientVersion": "Cursor agent client build announced to the service",
+    "openBrowser": "Open the sign-in page in the default browser",
+    "requestTimeoutMs": "Account and model request timeout in milliseconds",
+    "loginTimeoutMs": "Browser sign-in timeout in milliseconds",
+    "idleTimeoutMs": "Silent stream timeout in milliseconds",
+    "parkedTimeoutMs": "Pending DSH tool result timeout in milliseconds",
+    "modelCacheMs": "Model catalog cache duration in milliseconds",
+    "maxFrameBytes": "Maximum protocol frame bytes",
+    "maxParkedRuns": "Maximum simultaneous paused runs",
+    "auxiliaryProvider": "Provider for bounded title and compaction calls (optional)",
+    "auxiliaryModel": "Model for bounded title and compaction calls (optional)"
+  }
+}

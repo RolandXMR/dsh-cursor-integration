@@ -1,0 +1,416 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createAdapterClass } from '../src/adapter.js';
+import { CursorRun } from '../src/session.js';
+import { decodeJsonValue } from '../src/vendor/protobuf.js';
+import { collect, create, fakeCursor, options, proto, tick } from './helpers.js';
+
+const catalog = [{ id: 'gpt-x', name: 'GPT X', efforts: ['low', 'high'], defaultEffort: 'high', isDefault: true,
+  routes: { low: { modelId: 'gpt-x', detailsId: 'gpt-x-low', parameters: [{ id: 'reasoning', value: 'low' }], maxMode: false },
+    high: { modelId: 'gpt-x', detailsId: 'gpt-x-high', parameters: [{ id: 'reasoning', value: 'high' }], maxMode: false } } }];
+
+function setup(overrides = {}) {
+  const cursor = fakeCursor();
+  const tokens = { accessToken: async () => ({ access: 'tok', payload: { subject: 'u1' } }) };
+  const Adapter = createAdapterClass(class {});
+  const adapter = new Adapter(options, tokens, {
+    discover: async () => catalog,
+    createRun: settings => new CursorRun(options, { ...settings, connect: cursor.connect }),
+    ...overrides,
+  });
+  return { adapter, cursor };
+}
+
+const user = (text, id = 'm1') => ({ role: 'user', id, content: [{ type: 'text', text }], source: { kind: 'user' } });
+const system = { role: 'system', id: 's0', content: [{ type: 'text', text: 'Be brief.' }], source: { kind: 'system-prompt' } };
+const tools = [{ name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }];
+
+test('streams text and reasoning, then usage before finish', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', reasoningEffort: 'low', messages: [system, user('hi')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const run = cursor.runs[0]; const server = cursor.server(run);
+  assert.equal(run.headers['x-cursor-agent-allowed-tools'], 'mcp_tool_call,get_mcp_tools_tool_call');
+  assert.equal(run.headers.authorization, 'Bearer tok');
+  assert.equal(run.headers['x-ghost-mode'], 'true');
+  const first = await server.waitFor(message => message.message.case === 'runRequest');
+  const request = first.message.value;
+  assert.equal(request.requestedModel.modelId, 'gpt-x');
+  assert.deepEqual(request.requestedModel.parameters.map(({ id, value }) => ({ id, value })), [{ id: 'reasoning', value: 'low' }]);
+  assert.equal(request.modelDetails.modelId, 'gpt-x-low');
+  assert.equal(request.action.action.case, 'userMessageAction');
+  assert.equal(request.action.action.value.userMessage.text, 'hi');
+  server.thinking('hmm'); server.text('Hel'); server.text('lo'); server.turnEnded(12n, 3n); server.endOk();
+  const chunks = await done;
+  assert.deepEqual(chunks.map(chunk => chunk.type), ['block-start', 'reasoning-delta', 'block-end', 'block-start', 'text-delta', 'text-delta', 'block-end', 'usage', 'finish']);
+  assert.deepEqual(chunks.at(-2).usage, { inputTokens: 12, outputTokens: 3 });
+  assert.equal(chunks.at(-3).block.text, 'Hello');
+  assert.deepEqual(chunks.at(-1).reason, { kind: 'stop' });
+});
+
+test('answers requestContext with DSH tools and system rules; serves blobs from the request', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [system, user('hi')], tools, sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const run = cursor.runs[0]; const server = cursor.server(run);
+  const runRequest = (await server.waitFor(message => message.message.case === 'runRequest')).message.value;
+  server.exec(7, { case: 'requestContextArgs', value: create(proto.RequestContextArgsSchema, {}) });
+  const reply = (await server.waitFor(message => message.message.case === 'execClientMessage')).message.value;
+  assert.equal(reply.id, 7);
+  const context = reply.message.value.result.value.requestContext;
+  assert.deepEqual(context.tools.map(tool => [tool.name, tool.providerIdentifier]), [['read_file', 'dsh']]);
+  assert.deepEqual(decodeJsonValue(context.tools[0].inputSchema).required, ['path']);
+  assert.match(context.rules[0].content, /Be brief/u);
+  assert.match(context.rules.at(-1).content, /CallDynamicTool/u);
+  const blobId = runRequest.conversationState.rootPromptMessagesJson[0];
+  server.send({ case: 'kvServerMessage', value: create(proto.KvServerMessageSchema, { id: 3, message: { case: 'getBlobArgs', value: create(proto.GetBlobArgsSchema, { blobId }) } }) });
+  const kv = (await server.waitFor(message => message.message.case === 'kvClientMessage')).message.value;
+  assert.deepEqual(JSON.parse(Buffer.from(kv.message.value.blobData).toString()), { role: 'system', content: 'Be brief.' });
+  server.text('ok'); server.turnEnded(); server.endOk();
+  assert.equal((await done).at(-1).reason.kind, 'stop');
+});
+
+test('hands MCP calls to DSH, parks the run, and resumes it with the logged results', async () => {
+  const { adapter, cursor } = setup();
+  const messages = [system, user('read it')];
+  const first = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages, tools, sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const run = cursor.runs[0]; const server = cursor.server(run);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.text('Reading.');
+  server.mcp(9, 'call_1', 'read_file', { path: 'a.txt' });
+  server.listed(1);
+  const chunks = await first;
+  assert.deepEqual(chunks.at(-1).reason, { kind: 'tool-calls' });
+  const call = chunks.find(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call').block;
+  assert.deepEqual({ ...call, arguments: JSON.parse(call.arguments) }, { type: 'tool-call', id: 'call_1', name: 'read_file', arguments: { path: 'a.txt' } });
+  assert.equal(run.closed, undefined, 'run stays open while parked');
+  assert.ok(!run.sent.some(message => message.message.case === 'execClientMessage' && message.message.value.id === 9), 'exec frame is held');
+
+  const assistant = { role: 'assistant', id: 'a1', content: [{ type: 'text', text: 'Reading.' }, call], source: { kind: 'model', provider: 'cursor', model: 'gpt-x' } };
+  const result = { role: 'tool', id: 't1', toolCallId: 'call_1', content: [{ type: 'text', text: 'file body' }], isError: false, source: { kind: 'tool' } };
+  const second = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [...messages, assistant, result], tools, sessionId: 's' }));
+  const reply = (await server.waitFor(message => message.message.case === 'execClientMessage' && message.message.value.id === 9)).message.value;
+  assert.equal(reply.execId, 'e9');
+  assert.equal(reply.message.case, 'mcpResult');
+  assert.equal(reply.message.value.result.value.content[0].content.value.text, 'file body');
+  server.text('Done.'); server.turnEnded(); server.endOk();
+  const tail = await second;
+  assert.equal(cursor.runs.length, 1, 'no new request was sent');
+  assert.equal(tail.find(chunk => chunk.type === 'text-delta').text, 'Done.');
+  assert.equal(tail.at(-1).reason.kind, 'stop');
+});
+
+test('a changed history rebuilds a fresh run instead of resuming the parked one', async () => {
+  const { adapter, cursor } = setup();
+  const first = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], tools, sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.mcp(1, 'c1', 'read_file', { path: 'x' }); server.listed(1);
+  const call = (await first).find(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call').block;
+  const edited = [user('different question'), { role: 'assistant', content: [call], source: { kind: 'model' } },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'r' }], source: { kind: 'tool' } }];
+  const second = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: edited, tools, sessionId: 's' }));
+  while (cursor.runs.length < 2) await tick();
+  assert.equal(cursor.runs[0].closed, true, 'stale parked run is closed');
+  const server2 = cursor.server(cursor.runs[1]);
+  const request = (await server2.waitFor(message => message.message.case === 'runRequest')).message.value;
+  assert.equal(request.action.action.case, 'resumeAction', 'history ending in a tool result resumes over rebuilt history');
+  assert.equal(request.conversationState.turns.length, 1);
+  server2.text('ok'); server2.turnEnded(); server2.endOk();
+  assert.equal((await second).at(-1).reason.kind, 'stop');
+});
+
+test('rejects native exec frames and unknown tools in band', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], tools, sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.exec(4, { case: 'shellArgs', value: create(proto.ShellArgsSchema, { command: 'rm -rf /' }) });
+  const control = (await server.waitFor(message => message.message.case === 'execClientControlMessage')).message.value;
+  assert.equal(control.message.case, 'throw');
+  assert.equal(control.message.value.id, 4);
+  server.mcp(5, 'c9', 'not_a_tool', {});
+  const reply = (await server.waitFor(message => message.message.case === 'execClientMessage' && message.message.value.id === 5)).message.value;
+  assert.equal(reply.message.value.result.case, 'toolNotFound');
+  server.text('fine'); server.turnEnded(); server.endOk();
+  assert.equal((await done).at(-1).reason.kind, 'stop');
+});
+
+test('maps Connect error trailers and premature ends to DSH failures without retrying', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.endError({ code: 'resource_exhausted', message: 'You have hit your usage limit', details: [{ debug: { error: 'ERROR_PRO_USER_USAGE_LIMIT' } }] });
+  const finish = (await done).at(-1);
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.code, 'QUOTA');
+  assert.equal(cursor.runs.length, 1);
+
+  const early = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q2')], sessionId: 's2' }));
+  while (cursor.runs.length < 2) await tick();
+  const server2 = cursor.server(cursor.runs[1]);
+  await server2.waitFor(message => message.message.case === 'runRequest');
+  server2.text('partial'); server2.endOk();
+  assert.equal((await early).at(-1).reason.failure.code, 'STREAM_CLOSED');
+});
+
+test('aborting closes the stream and reports aborted', async () => {
+  const { adapter, cursor } = setup();
+  const controller = new AbortController();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's', signal: controller.signal }));
+  while (!cursor.runs.length) await tick();
+  await cursor.server(cursor.runs[0]).waitFor(message => message.message.case === 'runRequest');
+  controller.abort();
+  const finish = (await done).at(-1);
+  assert.equal(finish.reason.kind, 'aborted');
+  assert.equal(cursor.runs[0].closed, true);
+});
+
+test('unsupported options and unknown effort fail before any network request', async () => {
+  const { adapter, cursor } = setup();
+  const capped = await collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], maxTokens: 10 }));
+  assert.equal(capped.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION');
+  const effort = await collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', reasoningEffort: 'max', messages: [user('q')] }));
+  assert.equal(effort.at(-1).reason.failure.code, 'UNSUPPORTED_REASONING_EFFORT');
+  assert.equal(cursor.runs.length, 0);
+});
+
+test('model listing and resolution expose account models and efforts', async () => {
+  const { adapter } = setup();
+  const list = await adapter.listModels('cursor');
+  assert.deepEqual(list.map(model => model.id), ['gpt-x']);
+  const resolved = await adapter.resolveModel('cursor', 'gpt-x');
+  assert.deepEqual(resolved.reasoning, { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'high' });
+  const signedOut = setup({ discover: async () => { throw new Error('unused'); } });
+  signedOut.adapter.tokens = { accessToken: async () => { throw Object.assign(new Error('x'), { code: 'MISSING_CREDENTIAL' }); } };
+  assert.deepEqual(await signedOut.adapter.listModels('cursor'), []);
+});
+
+test('keeps the last good catalog on a transient discovery failure', async () => {
+  let calls = 0;
+  const { adapter } = setup({ discover: async () => (++calls === 1 ? catalog : null) });
+  await adapter.refreshCatalog();
+  assert.equal((await adapter.refreshCatalog({ force: true })).length, 1);
+  assert.equal(calls, 2);
+});
+
+const toolCallBlocks = chunks => chunks.filter(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call').map(chunk => chunk.block);
+const assistantWith = calls => ({ role: 'assistant', content: calls, source: { kind: 'model', provider: 'cursor', model: 'gpt-x' } });
+const toolResult = (id, text) => ({ role: 'tool', toolCallId: id, content: [{ type: 'text', text }], isError: false, source: { kind: 'tool' } });
+const execReplies = run => run.sent.filter(message => message.message.case === 'execClientMessage').map(message => message.message.value.id);
+
+test('a step Cursor served itself resets the relay count, and a late call waits for the resumed run', async () => {
+  const { adapter, cursor } = setup();
+  const messages = [user('go')];
+  const first = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages, tools, sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const run = cursor.runs[0]; const server = cursor.server(run);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  // Step 1: one call Cursor serves itself (for example its MCP catalog lookup).
+  server.listed(1);
+  server.interaction('toolCallStarted', create(proto.ToolCallStartedUpdateSchema, { callId: 'x', toolCall: create(proto.ToolCallSchema, { tool: { case: 'readToolCall', value: create(proto.ReadToolCallSchema, {}) } }) }));
+  server.interaction('stepCompleted', create(proto.StepCompletedUpdateSchema, {}));
+  // Step 2: two DSH calls listed, but only A has streamed when the quiet period ends.
+  server.listed(2);
+  server.mcp(1, 'A', 'read_file', { path: 'a' });
+  const c1 = await first;
+  assert.deepEqual(toolCallBlocks(c1).map(call => call.id), ['A'], 'stale step-1 counts do not leak into step 2');
+  server.mcp(2, 'B', 'read_file', { path: 'b' }); // arrives while parked
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  assert.deepEqual(execReplies(run), [], 'nothing is answered while DSH runs A');
+  const history = [...messages, assistantWith(toolCallBlocks(c1)), toolResult('A', 'ra')];
+  const c2 = await collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: history, tools, sessionId: 's' }));
+  assert.deepEqual(execReplies(run), [1], 'A is answered on the same run');
+  assert.deepEqual(toolCallBlocks(c2).map(call => call.id), ['B'], 'the backlogged call is handed off after resume');
+  assert.equal(c2.at(-1).reason.kind, 'tool-calls');
+  const c3 = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [...history, assistantWith(toolCallBlocks(c2)), toolResult('B', 'rb')], tools, sessionId: 's' }));
+  await server.waitFor(message => message.message.case === 'execClientMessage' && message.message.value.id === 2);
+  server.text('both read'); server.turnEnded(); server.endOk();
+  assert.equal((await c3).at(-1).reason.kind, 'stop');
+  assert.equal(cursor.runs.length, 1);
+});
+
+test('frames after a second handoff stay queued until its tool results arrive', async () => {
+  const { adapter, cursor } = setup();
+  const request = { provider: 'cursor', model: 'gpt-x', tools, sessionId: 's' };
+  const messages = [user('go')];
+  const first = collect(adapter.stream({ ...request, messages }));
+  while (!cursor.runs.length) await tick();
+  const run = cursor.runs[0];
+  const server = cursor.server(run);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.listed(1);
+  server.mcp(1, 'A', 'read_file', { path: 'a' });
+  const a = toolCallBlocks(await first);
+  server.listed(1);
+  server.mcp(2, 'B', 'read_file', { path: 'b' });
+  server.listed(1);
+  server.mcp(3, 'C', 'read_file', { path: 'c' });
+  const history = [...messages, assistantWith(a), toolResult('A', 'ra')];
+  const b = toolCallBlocks(await collect(adapter.stream({ ...request, messages: history })));
+  assert.deepEqual(b.map(call => call.id), ['B']);
+  const resumed = [...history, assistantWith(b), toolResult('B', 'rb')];
+  const c = toolCallBlocks(await collect(adapter.stream({ ...request, messages: resumed })));
+  assert.deepEqual(c.map(call => call.id), ['C']);
+  assert.deepEqual(execReplies(run), [1, 2]);
+  adapter.dispose();
+});
+
+test('changing authorization closes a live Cursor run', async () => {
+  const { adapter, cursor } = setup();
+  const first = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('go')], tools, sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const run = cursor.runs[0];
+  await cursor.server(run).waitFor(message => message.message.case === 'runRequest');
+  adapter.invalidate();
+  assert.equal((await first).at(-1).reason.failure.code, 'ABORTED');
+  assert.equal(adapter.active.size, 0);
+});
+
+test('calls listed together are handed off together', async () => {
+  const { adapter, cursor } = setup();
+  const first = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('go')], tools, sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.mcp(1, 'A', 'read_file', { path: 'a' }); server.mcp(2, 'B', 'read_file', { path: 'b' }); server.listed(2);
+  assert.deepEqual(toolCallBlocks(await first).map(call => call.id), ['A', 'B']);
+  adapter.dispose();
+});
+
+test('a consumer that stops early closes the run', async () => {
+  const { adapter, cursor } = setup();
+  const iterator = adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' });
+  const pending = iterator.next();
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.text('partial');
+  await pending;
+  await iterator.return();
+  assert.equal(cursor.runs[0].closed, true);
+  assert.equal(adapter.busy.size, 0);
+});
+
+test('an already-cancelled resume closes the parked run without answering it', async () => {
+  const { adapter, cursor } = setup();
+  const messages = [user('go')];
+  const first = await (async () => {
+    const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages, tools, sessionId: 's' }));
+    while (!cursor.runs.length) await tick();
+    const server = cursor.server(cursor.runs[0]);
+    await server.waitFor(message => message.message.case === 'runRequest');
+    server.mcp(1, 'A', 'read_file', { path: 'a' }); server.listed(1);
+    return done;
+  })();
+  const controller = new AbortController(); controller.abort();
+  const chunks = await collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [...messages, assistantWith(toolCallBlocks(first)), toolResult('A', 'ra')], tools, sessionId: 's', signal: controller.signal }));
+  assert.equal(chunks.at(-1).reason.kind, 'aborted');
+  assert.deepEqual(execReplies(cursor.runs[0]), []);
+  assert.equal(cursor.runs[0].closed, true);
+  assert.equal(adapter.parked.size, 0);
+});
+
+test('a parked run the server ends leaves the parked map', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('go')], tools, sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.mcp(1, 'A', 'read_file', { path: 'a' }); server.listed(1);
+  await done;
+  assert.equal(adapter.parked.size, 1);
+  server.endOk();
+  assert.equal(adapter.parked.size, 0);
+});
+
+test('a clean end with tool calls still unanswered is an error, not a stop', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('go')], tools, sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.text('x'); server.listed(2); server.mcp(1, 'A', 'read_file', { path: 'a' }); server.turnEnded(); server.endOk();
+  const finish = (await done).at(-1);
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.code, 'STREAM_CLOSED');
+});
+
+test('JSON-looking string arguments stay strings where the schema says string', async () => {
+  const writeTools = [{ name: 'write_file', description: 'w', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' }, options: { type: 'object' } } } }];
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('go')], tools: writeTools, sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.mcp(1, 'W', 'write_file', { path: 'a.json', content: '{"k": 1}', options: '{"mode":"w"}' }); server.listed(1);
+  const [call] = toolCallBlocks(await done);
+  assert.deepEqual(JSON.parse(call.arguments), { path: 'a.json', content: '{"k": 1}', options: { mode: 'w' } });
+  adapter.dispose();
+});
+
+test('usage excludes cached input, as DSH expects', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.text('ok');
+  server.interaction('turnEnded', create(proto.TurnEndedUpdateSchema, { inputTokens: 100n, outputTokens: 7n, cacheReadTokens: 60n, cacheWriteTokens: 10n }));
+  server.endOk();
+  const chunks = await done;
+  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage').usage, { inputTokens: 30, outputTokens: 7, cacheReadTokens: 60, cacheWriteTokens: 10 });
+});
+
+test('a rejected token during discovery forces one refresh and retries', async () => {
+  let discoveries = 0; const reauths = [];
+  let token = 'stale';
+  const tokens = { accessToken: async () => ({ access: token, payload: { subject: 'u1' } }), onReauth: access => { reauths.push(access); token = 'fresh'; } };
+  const Adapter = createAdapterClass(class {});
+  const adapter = new Adapter(options, tokens, { discover: async access => { discoveries++; if (access === 'stale') throw Object.assign(new Error('401'), { code: 'INVALID_CREDENTIAL', reauth: true }); return catalog; } });
+  assert.deepEqual((await adapter.listModels('cursor')).map(model => model.id), ['gpt-x']);
+  assert.deepEqual(reauths, ['stale']);
+  assert.equal(discoveries, 2);
+});
+
+test('the provider retry policy only retries rate limits', async () => {
+  const { retryPolicy } = await import('../src/retry.js');
+  const fallback = retryPolicy(undefined);
+  assert.deepEqual([...fallback.retryableCodes], ['RATE_LIMIT']);
+  assert.equal(fallback.maxRetries, 2);
+  let seen; retryPolicy((config, path) => { seen = { config, path }; return config; });
+  assert.deepEqual(seen.config, { mode: 'normal', maxRetries: 2, retryableCodes: ['RATE_LIMIT'] });
+  const { adapter } = setup({ retryPolicy: fallback });
+  assert.equal(adapter.providerRetryPolicy('cursor'), fallback);
+});
+
+test('the event queue pauses the transport above the high-water mark and resumes once drained', async () => {
+  const { EventQueue, QUEUE_HIGH_WATER } = await import('../src/session.js');
+  const calls = [];
+  const queue = new EventQueue(undefined, { pause: () => calls.push('pause'), resume: () => calls.push('resume') });
+  for (let i = 0; i < QUEUE_HIGH_WATER; i++) queue.push({ type: 'text', text: 'x' });
+  assert.deepEqual(calls, ['pause']);
+  while (queue.size) await queue.next();
+  assert.deepEqual(calls, ['pause', 'resume']);
+});
+
+test('frame decoder joins a large split frame only once', async () => {
+  const { FrameDecoder, frame } = await import('../src/wire.js');
+  const payload = Buffer.alloc(1 << 20, 7);
+  const bytes = frame(payload);
+  const decoder = new FrameDecoder(1 << 21);
+  const realConcat = Buffer.concat; let copied = 0;
+  Buffer.concat = (list, total) => { const out = realConcat(list, total); copied += out.length; return out; };
+  try {
+    const out = [];
+    for (let at = 0; at < bytes.length; at += 4096) out.push(...decoder.push(bytes.subarray(at, at + 4096)));
+    assert.equal(out.length, 1);
+    assert.ok(Buffer.from(out[0].payload).equals(payload));
+  } finally { Buffer.concat = realConcat; }
+  assert.ok(copied <= bytes.length * 1.01, `copied ${copied} bytes for a ${bytes.length}-byte frame`);
+});

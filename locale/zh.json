@@ -1,0 +1,20 @@
+{
+  "meta": {
+    "title": "Cursor",
+    "description": "在 DSH 中使用你的 Cursor 订阅。在浏览器中登录 Cursor 后，账号可用的模型会出现在常规模型选择器中，Cursor 的推理档位映射为 DSH 推理强度。Cursor 自带的文件、Shell 和网页工具均被禁用：所有工具调用都由 DSH 执行，遵循 DSH 审批并记录在会话中。令牌保存为 DSH 凭据，不写入配置。仅支持文本，图片附件不会发送。基于 Cursor 私有智能体协议，可能随时变化。"
+  },
+  "config": {
+    "apiBaseURL": "Cursor API 地址",
+    "clientVersion": "向服务声明的 Cursor 智能体客户端版本",
+    "openBrowser": "在默认浏览器中打开登录页面",
+    "requestTimeoutMs": "账号与模型请求超时（毫秒）",
+    "loginTimeoutMs": "浏览器登录超时（毫秒）",
+    "idleTimeoutMs": "流无响应超时（毫秒）",
+    "parkedTimeoutMs": "等待 DSH 工具结果的超时（毫秒）",
+    "modelCacheMs": "模型目录缓存时长（毫秒）",
+    "maxFrameBytes": "协议帧最大字节数",
+    "maxParkedRuns": "同时暂停的运行上限",
+    "auxiliaryProvider": "用于标题与压缩的提供方（可选）",
+    "auxiliaryModel": "用于标题与压缩的模型（可选）"
+  }
+}
