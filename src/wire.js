@@ -109,13 +109,12 @@ export class AgentRun {
   constructor(options, accessToken, { allowedTools, onMessage, onEnd, connect = http2.connect }) {
     this.onMessage = onMessage; this.onEnd = onEnd;
     this.#decoder = new FrameDecoder(options.maxFrameBytes);
-    this.requestId = randomUUID();
     this.#session = connect(options.apiBaseURL);
     this.#session.on('error', error => this.#end(failure('Cursor connection failed.', 'TRANSPORT', { cause: error })));
     this.#request = this.#session.request({
       ':method': 'POST', ':path': PATHS.run,
       ...cursorHeaders(options, accessToken, 'application/connect+proto'),
-      'x-request-id': this.requestId,
+      'x-request-id': randomUUID(),
       // Limit Cursor's built-in tool set to MCP calls DSH executes (the external-executor boundary).
       'x-cursor-agent-allowed-tools': allowedTools,
       te: 'trailers',
@@ -146,7 +145,6 @@ export class AgentRun {
     this.#request.on('error', error => this.#end(failure('Cursor stream failed.', 'TRANSPORT', { cause: error })));
     this.#request.on('close', () => this.#end());
   }
-  get closed() { return this.#settled; }
   /** Flow control: stop reading server frames while the consumer is behind. */
   pause() { if (!this.#settled) this.#request.pause?.(); }
   resume() { if (!this.#settled) this.#request.resume?.(); }
@@ -155,7 +153,9 @@ export class AgentRun {
     return this.#request.write(encodeClientMessage(message));
   }
   startHeartbeat(intervalMs = 5000) {
-    this.#heartbeat ??= setInterval(() => this.write({ case: 'clientHeartbeat', value: create(proto.ClientHeartbeatSchema, {}) }), intervalMs);
+    this.#heartbeat ??= setInterval(() => {
+      if (!this.#request.writableNeedDrain) this.write({ case: 'clientHeartbeat', value: create(proto.ClientHeartbeatSchema, {}) });
+    }, intervalMs);
     this.#heartbeat.unref?.();
   }
   #end(error) {

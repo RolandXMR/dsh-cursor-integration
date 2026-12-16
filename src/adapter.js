@@ -209,6 +209,8 @@ export function createAdapterClass(Base) {
             usage = event.usage;
           } else if (event.type === 'tool-calls') {
             const end = close(); if (end) yield end;
+            if (run.closed) throw run.closeError;
+            if (!key) throw failure('Cursor tool call without a DSH session cannot be resumed.', 'ABORTED');
             for (const call of event.calls) {
               const argumentsJson = JSON.stringify(call.arguments ?? {});
               const at = index++;
@@ -216,17 +218,15 @@ export function createAdapterClass(Base) {
               yield { type: 'tool-call-delta', index: at, id: call.id, name: call.name, argumentsDelta: argumentsJson };
               yield { type: 'block-end', index: at, block: { type: 'tool-call', id: call.id, name: call.name, arguments: argumentsJson } };
             }
-            if (key && !run.closed) {
-              // Park the open run; the next DSH request for this session answers its held MCP frames.
-              run.prefixLength = options.messages.length; run.prefixKey = canonical(options.messages);
-              run.toolsKey = canonical(options.tools ?? []); run.systemKey = canonical(options.system ?? null);
-              run.handedOffIds = event.calls.map(call => call.id);
-              for (const [otherKey, other] of this.parked) if (this.parked.size >= this.options.maxParkedRuns) { this.parked.delete(otherKey); other.onClosed = undefined; other.close(); }
-              run.park(); this.parked.set(key, run); parkedAgain = true;
-              const parkedRun = run;
-              // A parked run the server or a timer ends is dropped from the map with its blobs.
-              run.onClosed = () => { if (this.parked.get(key) === parkedRun) this.parked.delete(key); };
-            } else if (!key) run.close(failure('Cursor tool call without a DSH session cannot be resumed.', 'ABORTED'));
+            if (run.closed) throw run.closeError;
+            // The next DSH request answers the held frames on this run.
+            run.prefixLength = options.messages.length; run.prefixKey = canonical(options.messages);
+            run.toolsKey = canonical(options.tools ?? []); run.systemKey = canonical(options.system ?? null);
+            run.handedOffIds = event.calls.map(call => call.id);
+            for (const [otherKey, other] of this.parked) if (this.parked.size >= this.options.maxParkedRuns) { this.parked.delete(otherKey); other.onClosed = undefined; other.close(); }
+            run.park(); this.parked.set(key, run); parkedAgain = true;
+            const parkedRun = run;
+            run.onClosed = () => { if (this.parked.get(key) === parkedRun) this.parked.delete(key); };
             yield { type: 'finish', reason: { kind: 'tool-calls' } };
             return;
           }

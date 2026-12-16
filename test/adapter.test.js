@@ -325,16 +325,64 @@ test('an already-cancelled resume closes the parked run without answering it', a
   assert.equal(adapter.parked.size, 0);
 });
 
-test('a parked run the server ends leaves the parked map', async () => {
+test('a disconnected parked run rebuilds from the logged tool result', async () => {
+  const { adapter, cursor } = setup();
+  const options = { provider: 'cursor', model: 'gpt-x', messages: [user('go')], tools, sessionId: 's' };
+  const done = collect(adapter.stream(options));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.mcp(1, 'A', 'read_file', { path: 'a' }); server.listed(1);
+  const calls = toolCallBlocks(await done);
+  assert.equal(adapter.parked.size, 1);
+  server.endOk();
+  assert.equal(adapter.parked.size, 0);
+
+  const history = [...options.messages, assistantWith(calls), toolResult('A', 'logged result')];
+  const resumed = collect(adapter.stream({ ...options, messages: history }));
+  while (cursor.runs.length < 2) await tick();
+  const next = cursor.server(cursor.runs[1]);
+  const request = (await next.waitFor(message => message.message.case === 'runRequest')).message.value;
+  assert.equal(request.action.action.case, 'resumeAction');
+  const resultBlob = request.conversationState.rootPromptMessagesJson.at(-1);
+  next.send({ case: 'kvServerMessage', value: create(proto.KvServerMessageSchema, { id: 3, message: { case: 'getBlobArgs', value: create(proto.GetBlobArgsSchema, { blobId: resultBlob }) } }) });
+  const kv = (await next.waitFor(message => message.message.case === 'kvClientMessage')).message.value;
+  const result = JSON.parse(Buffer.from(kv.message.value.blobData).toString());
+  assert.equal(result.content[0].toolCallId, 'A');
+  assert.equal(result.content[0].result, 'logged result');
+  assert.deepEqual(execReplies(cursor.runs[0]), []);
+  next.text('Done.'); next.turnEnded(); next.endOk();
+  assert.equal((await resumed).at(-1).reason.kind, 'stop');
+});
+
+test('a disconnect before tool handoff preserves the transport failure', async () => {
   const { adapter, cursor } = setup();
   const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('go')], tools, sessionId: 's' }));
   while (!cursor.runs.length) await tick();
   const server = cursor.server(cursor.runs[0]);
   await server.waitFor(message => message.message.case === 'runRequest');
   server.mcp(1, 'A', 'read_file', { path: 'a' }); server.listed(1);
-  await done;
-  assert.equal(adapter.parked.size, 1);
+  server.endError({ code: 'deadline_exceeded', message: 'Tool connection expired' });
+  const chunks = await done;
+  assert.deepEqual(toolCallBlocks(chunks), []);
+  assert.equal(chunks.at(-1).reason.failure?.code, 'TIMEOUT');
+  assert.equal(adapter.parked.size, 0);
+});
+
+test('a disconnect during tool handoff prevents a tool-calls finish', async () => {
+  const { adapter, cursor } = setup();
+  const stream = adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('go')], tools, sessionId: 's' });
+  const first = stream.next();
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.mcp(1, 'A', 'read_file', { path: 'a' }); server.listed(1);
+  assert.equal((await first).value.type, 'block-start');
+  assert.equal((await stream.next()).value.type, 'tool-call-delta');
+  assert.equal((await stream.next()).value.type, 'block-end');
   server.endOk();
+  const chunks = await collect(stream);
+  assert.equal(chunks.at(-1).reason.failure?.code, 'STREAM_CLOSED');
   assert.equal(adapter.parked.size, 0);
 });
 

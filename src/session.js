@@ -301,16 +301,15 @@ export class CursorRun {
     this.closed = true;
     clearTimeout(this.idleTimer); clearTimeout(this.quietTimer);
     const pending = this.held.size > 0 || this.handedOff.length > 0;
-    if (error) this.queue.close(error);
     // A clean transport end is success only after the turn ended (or its final step completed) with no calls left unanswered.
-    else if (!pending && (this.turnEnded || this.stepCompletedLatest)) {
-      this.queue.close(Object.assign(failure('Cursor stream ended.', 'STREAM_CLOSED'), { clean: true }));
-    } else {
-      this.queue.close(failure(pending
-        ? 'Cursor ended the stream while tool calls were still unanswered; the request was not retried.'
-        : 'Cursor closed the stream before the turn ended; the request was not retried.', 'STREAM_CLOSED'));
+    if (!error && !pending && (this.turnEnded || this.stepCompletedLatest)) {
+      error = Object.assign(failure('Cursor stream ended.', 'STREAM_CLOSED'), { clean: true });
     }
-    this.backlog = undefined; this.held.clear();
+    this.closeError = error ?? failure(pending
+      ? 'Cursor ended the stream while tool calls were still unanswered; the request was not retried.'
+      : 'Cursor closed the stream before the turn ended; the request was not retried.', 'STREAM_CLOSED');
+    this.queue.close(this.closeError);
+    this.backlog = undefined; this.held.clear(); this.handedOff = [];
     // Release the conversation blobs; a closed run is never resumed.
     this.blobs = new Map();
     this.onClosed?.();
