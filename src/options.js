@@ -24,8 +24,9 @@ export const DEFAULTS = Object.freeze({
   requestTimeoutMs: 30_000,
   loginTimeoutMs: 300_000,
   idleTimeoutMs: 180_000,
-  parkedTimeoutMs: 600_000,
+  parkedTimeoutMs: 660_000, // Leave time to deliver a result after DSH's 600-second job wait.
   modelCacheMs: 300_000,
+  fallbackContextWindow: 96_000, // DSH pressure budget when Cursor omits model capacity.
   maxFrameBytes: 16 * 1024 * 1024,
   maxParkedRuns: 8,
   auxiliaryProvider: '',
@@ -49,7 +50,7 @@ export function resolveOptions(input = {}) {
   }
   if (Boolean(options.auxiliaryProvider) !== Boolean(options.auxiliaryModel)) throw new Error('auxiliaryProvider and auxiliaryModel must be configured together');
   if (options.auxiliaryProvider === PROVIDER) throw new Error('The auxiliary provider must not route back to Cursor');
-  for (const key of ['requestTimeoutMs', 'loginTimeoutMs', 'idleTimeoutMs', 'parkedTimeoutMs', 'modelCacheMs', 'maxFrameBytes', 'maxParkedRuns']) {
+  for (const key of ['requestTimeoutMs', 'loginTimeoutMs', 'idleTimeoutMs', 'parkedTimeoutMs', 'modelCacheMs', 'fallbackContextWindow', 'maxFrameBytes', 'maxParkedRuns']) {
     if (!Number.isSafeInteger(options[key]) || options[key] <= 0 || options[key] > 1_000_000_000) throw new Error(`${key} must be a positive integer`);
   }
   return Object.freeze(options);

@@ -92,6 +92,10 @@ test('frame decoder handles split frames and rejects oversize or compressed fram
   assert.throws(() => [...new FrameDecoder(2).push(frame(Buffer.from('abc')))], { code: 'INVALID_RESPONSE' });
   assert.throws(() => [...new FrameDecoder(10).push(frame(Buffer.from('a'), 1))], { code: 'INVALID_RESPONSE' });
   assert.equal(classifyEndStream(Buffer.from('{}')), undefined);
+  const classify = error => classifyEndStream(Buffer.from(JSON.stringify({ error }))).code;
+  assert.equal(classify({ code: 'invalid_argument', message: 'Context window exceeded' }), 'CONTEXT_WINDOW_EXCEEDED');
+  assert.equal(classify({ code: 'internal', message: 'ERROR_MAX_TOKENS' }), 'CONTEXT_WINDOW_EXCEEDED');
+  assert.equal(classify({ code: 'resource_exhausted', message: 'Account usage limit reached' }), 'QUOTA');
   assert.equal(classifyEndStream(Buffer.from(JSON.stringify({ error: { code: 'unauthenticated', message: 'no' } }))).code, 'INVALID_CREDENTIAL');
   assert.equal(classifyEndStream(Buffer.from(JSON.stringify({ error: { code: 'unauthenticated', message: 'no' } }))).reauth, true);
   assert.equal(classifyEndStream(Buffer.from(JSON.stringify({ error: { code: 'permission_denied', message: 'no' } }))).code, 'AUTH');

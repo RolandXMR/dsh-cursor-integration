@@ -133,7 +133,7 @@ export class CursorRun {
     const value = message.message.value;
     const heartbeat = kind === 'interactionUpdate' && value.message.case === 'heartbeat';
     // Server heartbeats keep an active run alive, but never extend a parked run past parkedTimeoutMs.
-    if (!heartbeat || !this.parked) this.#touch();
+    if (!this.parked) this.#touch();
     if (heartbeat) return;
     // Blob traffic is answered at once; everything else waits while DSH executes handed-off calls.
     if (this.backlog && kind !== 'kvServerMessage') { this.backlog.push(message); return; }
@@ -172,13 +172,17 @@ export class CursorRun {
       case 'stepCompleted': this.stepCompletedLatest = true; break;
       case 'turnEnded': {
         this.turnEnded = true;
-        const n = field => (typeof value[field] === 'bigint' && value[field] > 0n ? Number(value[field]) : 0);
+        const n = field => {
+          const count = value[field];
+          if (typeof count !== 'bigint' || count < 0n || count > BigInt(Number.MAX_SAFE_INTEGER)) return;
+          return Number(count);
+        };
         const input = n('inputTokens'); const output = n('outputTokens');
         const cacheRead = n('cacheReadTokens'); const cacheWrite = n('cacheWriteTokens'); const reasoning = n('reasoningTokens');
-        if (input || output || cacheRead || cacheWrite) {
+        if (output !== undefined) {
           // Cursor's input counter includes cache hits and writes; DSH's `inputTokens` excludes them (OMP `applyTurnEndedUsage`).
           this.queue.push({ type: 'usage', usage: {
-            inputTokens: Math.max(input - cacheRead - cacheWrite, 0), outputTokens: output,
+            inputTokens: Math.max((input ?? 0) - (cacheRead ?? 0) - (cacheWrite ?? 0), 0), outputTokens: output,
             ...(cacheRead ? { cacheReadTokens: cacheRead } : {}), ...(cacheWrite ? { cacheWriteTokens: cacheWrite } : {}),
             ...(reasoning ? { reasoningTokens: reasoning } : {}),
           } });

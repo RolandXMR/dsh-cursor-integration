@@ -76,8 +76,11 @@ export function classifyEndStream(payload) {
   if (!error || typeof error !== 'object') return undefined;
   const raw = JSON.stringify(error);
   const named = [...CURSOR_ERROR_CODES.keys()].find(name => raw.includes(name));
-  const code = named ? CURSOR_ERROR_CODES.get(named) : CONNECT_CODES.get(error.code) ?? 'SERVER';
   const serverMessage = typeof error.message === 'string' ? error.message.trim() : '';
+  // Some Connect trailers omit Cursor's enum. Require explicit context-limit wording so quota stays quota.
+  const overflow = /\bcontext[\s_-](?:window|length)[\s_-](?:is[\s_-])?(?:exceeded|overflow)|\b(?:maximum|max) (?:allowed )?context (?:length|window)|\b(?:input|prompt|request) (?:is )?too (?:long|large) for (?:the |this )?(?:model(?:'s)? )?context\b/iu.test(serverMessage);
+  const code = named ? CURSOR_ERROR_CODES.get(named)
+    : overflow ? 'CONTEXT_WINDOW_EXCEEDED' : CONNECT_CODES.get(error.code) ?? 'SERVER';
   const generic = !serverMessage || /^(?:error|unknown error|internal error)$/iu.test(serverMessage);
   const message = generic ? GENERIC_MESSAGES[code] ?? 'Cursor ended the request with an error.' : `Cursor: ${serverMessage.slice(0, 500)}`;
   return failure(message, code, { connectCode: error.code, cursorError: named, ...(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL'].includes(code) ? { reauth: true } : {}) });

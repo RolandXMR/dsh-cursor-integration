@@ -83,6 +83,7 @@ export function toolsRule(tools = []) {
   return [
     `Tools in the \`${TOOL_NAMESPACE}\` dynamic namespace are executed by the DeepSeek Harness host (with its own approvals). Invoke them directly via \`CallDynamicTool\` (\`namespace: "${TOOL_NAMESPACE}"\`, \`toolName\`, \`arguments\`); call \`GetDynamicTools\` only when you need a tool's full documentation.`,
     'Native Cursor file, shell, search and browser tools are unavailable in this session; use these tools instead.',
+    'Use the logged results of completed tool calls when continuing from history. Call tools only for work that is still needed.',
     '',
     ...lines,
   ].join('\n');
@@ -97,14 +98,15 @@ export function requestRules(options) {
 }
 
 const isTurnStart = message => message.role === 'user' || message.role === 'developer';
-/** Only a user message opens a Cursor turn; developer context never splits a turn or drops its steps. */
-const opensTurn = message => message.role === 'user' && blocksText(message.content).trim().length > 0;
+const isStepContext = message => message.role === 'developer' || message.source?.kind === 'time-context';
+/** Only task and checkpoint messages open Cursor turns. Step context remains in the root history. */
+const opensTurn = message => message.role === 'user' && !isStepContext(message) && blocksText(message.content).trim().length > 0;
 
 /** Index of the user message that becomes the run's action, or -1 for a resume over the whole history. */
 export function promptIndex(messages) {
   let index = messages.length - 1;
-  while (index >= 0 && messages[index].role === 'developer') index--;
-  return index >= 0 && messages[index].role === 'user' && blocksText(messages[index].content).trim() ? index : -1;
+  while (index >= 0 && isStepContext(messages[index])) index--;
+  return index >= 0 && opensTurn(messages[index]) ? index : -1;
 }
 
 /** Cursor sends the last message as the run's user message; developer context after the prompt moves ahead of it. */
@@ -247,7 +249,8 @@ export function compactionRequest(options) {
  */
 export function buildRunRequest(options, route, { conversationId = randomUUID(), blobs = new Map() } = {}) {
   validateContent(options.messages);
-  const systemIds = (systemTexts(options).length ? systemTexts(options) : ['You are a helpful assistant.'])
+  const system = systemTexts(options);
+  const systemIds = (system.length ? system : ['You are a helpful assistant.'])
     .map(content => storeJson(blobs, { role: 'system', content }));
   const { history, prompt } = orderedHistory(options.messages);
   const root = [...systemIds, ...rootPromptEntries(history, blobs)];

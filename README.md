@@ -31,7 +31,9 @@ The older `dsh-cursor-subscription` package uses a different provider id (`curso
 
 ## Configuration
 
-All fields are optional: `apiBaseURL` (Cursor HTTPS origin only), `clientVersion` (the agent CLI build announced to Cursor), `openBrowser`, `requestTimeoutMs`, `loginTimeoutMs`, `idleTimeoutMs`, `parkedTimeoutMs`, `modelCacheMs`, `maxFrameBytes`, `maxParkedRuns`, `auxiliaryProvider`, `auxiliaryModel`.
+All fields are optional: `apiBaseURL` (Cursor HTTPS origin only), `clientVersion` (the agent CLI build announced to Cursor), `openBrowser`, `requestTimeoutMs`, `loginTimeoutMs`, `idleTimeoutMs`, `parkedTimeoutMs`, `modelCacheMs`, `maxFrameBytes`, `maxParkedRuns`, `fallbackContextWindow`, `auxiliaryProvider`, `auxiliaryModel`.
+
+DSH uses Cursor's reported context capacity for auto-compact. When a discovered route has no capacity, `fallbackContextWindow` supplies a 96,000-token budget by default. This budget is configurable. Parked tool streams have a 660-second deadline by default, leaving time for result delivery after DSH's 600-second job wait.
 
 ## Development
 

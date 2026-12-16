@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { PROVIDER, failure } from './options.js';
+import { failure } from './options.js';
 import { discoverModels, effortName, resolveRoute } from './models.js';
 import { buildRunRequest, compactionRequest, mcpResultFromToolMessage, validateContent } from './request.js';
 import { CursorRun } from './session.js';
@@ -90,11 +90,11 @@ export function createAdapterClass(Base) {
 
     async resolveModel(provider, id, signal) {
       let model = this.catalog.find(candidate => candidate.id === id);
-      if (!model) { try { model = (await this.refreshCatalog({ signal })).find(candidate => candidate.id === id); } catch { /* resolve without metadata */ } }
+      if (!model) { try { model = (await this.refreshCatalog({ signal })).find(candidate => candidate.id === id); } catch { signal?.throwIfAborted(); } }
       if (!model) return { provider, id, name: id };
       return {
         ...this.#info(provider, model),
-        ...(model.contextWindow ? { context: { contextWindow: model.contextWindow } } : {}),
+        context: { contextWindow: model.contextWindow ?? this.options.fallbackContextWindow },
         ...(model.efforts.length ? { reasoning: { efforts: model.efforts.map(effort => ({ id: effort, name: effortName(effort) })), ...(model.defaultEffort ? { defaultEffort: model.defaultEffort } : {}) } } : {}),
       };
     }
@@ -206,7 +206,7 @@ export function createAdapterClass(Base) {
           } else if (event.type === 'reasoning-end') {
             if (open?.kind === 'reasoning') { const end = close(); if (end) yield end; }
           } else if (event.type === 'usage') {
-            usage = Object.fromEntries(Object.entries(event.usage).filter(([, value]) => Number.isSafeInteger(value) && value >= 0));
+            usage = event.usage;
           } else if (event.type === 'tool-calls') {
             const end = close(); if (end) yield end;
             for (const call of event.calls) {

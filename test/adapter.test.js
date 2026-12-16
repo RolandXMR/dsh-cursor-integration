@@ -25,6 +25,13 @@ const user = (text, id = 'm1') => ({ role: 'user', id, content: [{ type: 'text',
 const system = { role: 'system', id: 's0', content: [{ type: 'text', text: 'Be brief.' }], source: { kind: 'system-prompt' } };
 const tools = [{ name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }];
 
+test('pressure metadata falls back only for catalog models missing their window', async () => {
+  const { adapter } = setup({ discover: async () => [...catalog, { ...catalog[0], id: 'wide', contextWindow: 272_000 }] });
+  assert.deepEqual((await adapter.resolveModel('cursor', 'gpt-x')).context, { contextWindow: options.fallbackContextWindow });
+  assert.deepEqual((await adapter.resolveModel('cursor', 'wide')).context, { contextWindow: 272_000 });
+  assert.equal((await adapter.resolveModel('cursor', 'unknown')).context, undefined);
+});
+
 test('streams text and reasoning, then usage before finish', async () => {
   const { adapter, cursor } = setup();
   const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', reasoningEffort: 'low', messages: [system, user('hi')], sessionId: 's' }));
@@ -101,7 +108,7 @@ test('hands MCP calls to DSH, parks the run, and resumes it with the logged resu
   assert.equal(tail.at(-1).reason.kind, 'stop');
 });
 
-test('a changed history rebuilds a fresh run instead of resuming the parked one', async () => {
+test('a compacted history rebuilds a fresh run with logged results and keeps step context out of the action', async () => {
   const { adapter, cursor } = setup();
   const first = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], tools, sessionId: 's' }));
   while (!cursor.runs.length) await tick();
@@ -109,8 +116,10 @@ test('a changed history rebuilds a fresh run instead of resuming the parked one'
   await server.waitFor(message => message.message.case === 'runRequest');
   server.mcp(1, 'c1', 'read_file', { path: 'x' }); server.listed(1);
   const call = (await first).find(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call').block;
-  const edited = [user('different question'), { role: 'assistant', content: [call], source: { kind: 'model' } },
-    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'r' }], source: { kind: 'tool' } }];
+  const checkpoint = { ...user('checkpoint'), source: { kind: 'compact-checkpoint', compactionId: 'c' } };
+  const edited = [checkpoint, { role: 'assistant', content: [call], source: { kind: 'model' } },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'r' }], source: { kind: 'tool' } },
+    { ...user('clock update'), source: { kind: 'time-context' } }];
   const second = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: edited, tools, sessionId: 's' }));
   while (cursor.runs.length < 2) await tick();
   assert.equal(cursor.runs[0].closed, true, 'stale parked run is closed');
@@ -461,7 +470,7 @@ test('a compaction over the requested cap fails without truncation', async () =>
 test('a compaction without reported output tokens cannot verify the cap and fails closed', async () => {
   const { server, done } = await startCompaction();
   server.text('summary');
-  server.interaction('turnEnded', create(proto.TurnEndedUpdateSchema, {}));
+  server.interaction('turnEnded', create(proto.TurnEndedUpdateSchema, { inputTokens: 10n }));
   server.endOk();
   const finish = (await done).at(-1);
   assert.equal(finish.reason.kind, 'error');

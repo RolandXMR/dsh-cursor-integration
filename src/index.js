@@ -20,6 +20,7 @@ export const Config = z.object({
   idleTimeoutMs: z.number().default(DEFAULTS.idleTimeoutMs),
   parkedTimeoutMs: z.number().default(DEFAULTS.parkedTimeoutMs),
   modelCacheMs: z.number().default(DEFAULTS.modelCacheMs),
+  fallbackContextWindow: z.number().default(DEFAULTS.fallbackContextWindow),
   maxFrameBytes: z.number().default(DEFAULTS.maxFrameBytes),
   maxParkedRuns: z.number().default(DEFAULTS.maxParkedRuns),
   auxiliaryProvider: z.string().default(''),
