@@ -2,7 +2,7 @@
 
 A DSH model provider that uses your **Cursor subscription**. Sign in with Cursor in your browser, then pick the models your account can use in DSH's normal model selector. Cursor provides the model; **DSH runs every tool**, with its own approvals, sandbox and session log.
 
-Tested with DSH 0.2.2-rc.5. A signed-in session completed a multi-step turn with Gemini 4 Hydrogen and DSH tools. Billing and the rendered account settings card remain unverified. This integration uses Cursor's **private** agent protocol, which can change without notice.
+Tested with DSH 0.2.2-rc.5. A signed-in session completed a multi-step turn with Gemini 4 Hydrogen and DSH tools, and native Cursor compaction was verified end-to-end (a real `/compact` produced a structured checkpoint; the cap check passed). Billing and the rendered account settings card remain unverified. This integration uses Cursor's **private** agent protocol, which can change without notice.
 
 ## How it works
 
