@@ -45,7 +45,7 @@ npm run vendor -- /path/to/oh-my-pi   # regenerate src/vendor from the pinned OM
 
 `src/vendor/` is generated from [oh-my-pi](https://github.com/can1357/oh-my-pi) commit `3165828793938ffd451ca9fc0270677cd53c138c` (MIT, see `src/vendor/LICENSE-oh-my-pi`): its zero-dependency protobuf codec and the Cursor agent protocol schema, with TypeScript types stripped. The auth, discovery, external-executor relay and history-rebuild logic is a Node ESM port of OMP's Cursor provider, adapted to DSH's `LlmAdapter` stream contract. Constants (`client_id`, refresh endpoint, allowed-tools header) were cross-checked against the installed Cursor Desktop 3.32.25.
 
-The account card follows the structure of [dsh-trae-integration](https://github.com/RolandXMR/dsh-trae-integration): a plugin-owned Typert Remote service that accepts only the authenticated browser peer; no sign-in tool is exposed to the model.
+The account card follows the structure of [dsh-trae-integration](https://github.com/RolandXMR/dsh-trae-integration): a plugin-owned Typert Remote service that accepts the legacy browser Peer and the private Desktop-authenticated Peer introduced in `0.3.0-rc.3`. Other owner/API Peers and direct Host calls remain rejected; no sign-in tool is exposed to the model.
 
 ## Notes
 

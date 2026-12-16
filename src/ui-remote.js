@@ -73,8 +73,11 @@ export class CursorUiRemoteService extends TypertRemoteService {
     for (const initialize of remoteInitializers) initialize.call(this);
   }
   async callBrowser(action, payload) {
-    // API and in-process owner Peers must not receive account authority.
-    if (!this.ctx.connection.browserPeer || this.ctx.invocation?.peer !== this.ctx.connection.browserPeer) {
+    const peer = this.ctx.invocation?.peer;
+    // Desktop now uses a Peer owned by its private credential verifier. Other owner Peers can belong to API clients.
+    const desktop = peer?.principal.kind === 'owner'
+      && peer.ctx?.fiber.parent.fiber.runtime?.name === 'host-authentication-desktop';
+    if (!peer || (!desktop && peer !== this.ctx.connection.browserPeer)) {
       throw new RemoteError('cursor/forbidden', 'Cursor account controls are available only to the authenticated browser UI.', {});
     }
     try { return parseUiStatus(await this.controller.call(action, payload)); }
