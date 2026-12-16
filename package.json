@@ -1,6 +1,6 @@
 {
   "name": "dsh-cursor-integration",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Cursor subscription sign-in and account-discovered models for DSH, with DSH-executed tools.",
   "type": "module",
   "license": "MIT",

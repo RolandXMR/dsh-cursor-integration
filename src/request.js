@@ -221,6 +221,27 @@ export function validateContent(messages) {
 }
 
 /**
+ * Shape DSH's compaction call for Cursor. The summary must never hand off a tool call, so the
+ * DSH tool catalog is dropped (the historical tool calls stay in the replayed transcript).
+ * Cursor has no native output cap, so the requested maxTokens is added as guidance to DSH's own
+ * final summarization instruction; the adapter verifies the cap against reported usage.
+ */
+export function compactionRequest(options) {
+  const capHint = Number.isSafeInteger(options.maxTokens) && options.maxTokens > 0
+    ? ` Keep your whole output, reasoning included, well under ${options.maxTokens} tokens.`
+    : '';
+  if (!capHint) return { ...options, tools: undefined };
+  const messages = options.messages.map((message, index) => {
+    if (index !== options.messages.length - 1 || message.role !== 'user' || !Array.isArray(message.content)) return message;
+    let lastText = -1;
+    message.content.forEach((block, i) => { if (block?.type === 'text' && typeof block.text === 'string') lastText = i; });
+    if (lastText < 0) return message;
+    return { ...message, content: message.content.map((block, i) => (i === lastText ? { ...block, text: `${block.text}${capHint}` } : block)) };
+  });
+  return { ...options, tools: undefined, messages };
+}
+
+/**
  * Build one `AgentRunRequest` from the logged DSH request. History always comes from DSH's
  * messages (the session log is the source of truth); no Cursor-side checkpoint is reused.
  */

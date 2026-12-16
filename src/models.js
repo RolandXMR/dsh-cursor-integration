@@ -107,7 +107,6 @@ export function richCatalog(available, defaultModel) {
         ...(Number.isSafeInteger(context) && context > 0 ? { contextWindow: context } : {}),
         efforts, ...(preferred?.effort && efforts.includes(preferred.effort) ? { defaultEffort: preferred.effort } : {}),
         routes, isDefault: Boolean(defaultSlug) && lane.entries.some(entry => entry.detailsId === defaultSlug || baseId === defaultSlug) && lane.maxMode === Boolean(defaultModel?.maxMode),
-        supportsImages: details.supportsImages === true,
       });
     }
   }
@@ -124,7 +123,7 @@ export function legacyCatalog(usable, defaultModel) {
     models.push({
       id, name: text(details.displayName) || text(details.displayModelId) || id, efforts: [],
       routes: { '': { modelId: id, detailsId: id, parameters: [], maxMode: details.maxMode === true } },
-      isDefault: text(defaultModel?.modelId) === id, supportsImages: false,
+      isDefault: text(defaultModel?.modelId) === id,
     });
   }
   return models;

@@ -414,3 +414,106 @@ test('frame decoder joins a large split frame only once', async () => {
   } finally { Buffer.concat = realConcat; }
   assert.ok(copied <= bytes.length * 1.01, `copied ${copied} bytes for a ${bytes.length}-byte frame`);
 });
+
+const summarizeMessages = () => [system, user('Condense the conversation above.')];
+
+async function startCompaction(overrides = {}) {
+  const setupResult = setup();
+  const request = { provider: 'cursor', model: 'gpt-x', messages: summarizeMessages(), tools, sessionId: 's', purpose: 'compaction', maxTokens: 100, ...overrides };
+  const done = collect(setupResult.adapter.stream(request));
+  while (!setupResult.cursor.runs.length) await tick();
+  const run = setupResult.cursor.runs[0];
+  const server = setupResult.cursor.server(run);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  return { ...setupResult, run, server, done };
+}
+
+test('DSH compaction runs natively on Cursor, tool-free, with cap guidance and verified usage', async () => {
+  const { adapter, run, server, done } = await startCompaction();
+  const requestMessage = run.sent.find(message => message.message.case === 'runRequest').message.value;
+  const prompt = requestMessage.action.action.value.userMessage.text;
+  assert.match(prompt, /Condense the conversation above\./u);
+  assert.match(prompt, /under 100 tokens/u);
+  server.exec(7, { case: 'requestContextArgs', value: create(proto.RequestContextArgsSchema, {}) });
+  const reply = (await server.waitFor(message => message.message.case === 'execClientMessage' && message.message.value.id === 7)).message.value;
+  const context = reply.message.value.result.value.requestContext;
+  assert.deepEqual(context.tools, []);
+  server.text('## Summary');
+  server.turnEnded(10n, 100n);
+  server.endOk();
+  const chunks = await done;
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.equal(chunks.find(chunk => chunk.type === 'usage').usage.outputTokens, 100);
+  adapter.dispose();
+});
+
+test('a compaction over the requested cap fails without truncation', async () => {
+  const { server, done } = await startCompaction();
+  server.text('a very long summary');
+  server.turnEnded(10n, 101n);
+  server.endOk();
+  const finish = (await done).at(-1);
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.code, 'UNSUPPORTED_OPTION');
+  assert.match(finish.reason.failure.message, /101 output tokens, over the requested cap of 100/u);
+});
+
+test('a compaction without reported output tokens cannot verify the cap and fails closed', async () => {
+  const { server, done } = await startCompaction();
+  server.text('summary');
+  server.interaction('turnEnded', create(proto.TurnEndedUpdateSchema, {}));
+  server.endOk();
+  const finish = (await done).at(-1);
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.code, 'UNSUPPORTED_OPTION');
+  assert.match(finish.reason.failure.message, /could not be verified/u);
+});
+
+test('an uncapped compaction stays tool-free and adds no cap guidance', async () => {
+  const { adapter, run, server, done } = await startCompaction({ maxTokens: undefined });
+  const prompt = run.sent.find(message => message.message.case === 'runRequest').message.value.action.action.value.userMessage.text;
+  assert.doesNotMatch(prompt, /tokens/u);
+  server.text('summary');
+  server.turnEnded();
+  server.endOk();
+  assert.equal((await done).at(-1).reason.kind, 'stop');
+  adapter.dispose();
+});
+
+test('invalid compaction caps fail before any network request', async () => {
+  const { adapter, cursor } = setup();
+  for (const maxTokens of [0, 1.5]) {
+    const chunks = await collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('c')], purpose: 'compaction', maxTokens }));
+    assert.equal(chunks.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION');
+  }
+  assert.equal(cursor.runs.length, 0);
+});
+
+test('session titles still require a bounded auxiliary provider', async () => {
+  const { adapter, cursor } = setup();
+  const chunks = await collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('t')], purpose: 'session-title', maxTokens: 32 }));
+  assert.equal(chunks.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION');
+  assert.match(chunks.at(-1).reason.failure.message, /titles/u);
+  assert.equal(cursor.runs.length, 0);
+});
+
+test('a configured bounded auxiliary stream owns capped compaction without touching Cursor', async () => {
+  let forwarded;
+  const bounded = async function* (input) { forwarded = input; yield { type: 'finish', reason: { kind: 'stop' } }; };
+  const { adapter, cursor } = setup({ boundedAuxiliaryStream: bounded });
+  const chunks = await collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('c')], purpose: 'compaction', maxTokens: 50 }));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.equal(forwarded.maxTokens, 50);
+  assert.equal(cursor.runs.length, 0);
+});
+
+test('compactionRequest appends guidance without mutating the logged request', async () => {
+  const { compactionRequest } = await import('../src/request.js');
+  const messages = [user('instruction')];
+  const input = { messages, tools, maxTokens: 128 };
+  const shaped = compactionRequest(input);
+  assert.equal(shaped.tools, undefined);
+  assert.equal(input.tools, tools, 'original tools untouched');
+  assert.equal(messages[0].content[0].text, 'instruction', 'original message untouched');
+  assert.match(shaped.messages[0].content[0].text, /under 128 tokens/u);
+});

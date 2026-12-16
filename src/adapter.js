@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { PROVIDER, failure } from './options.js';
 import { discoverModels, effortName, resolveRoute } from './models.js';
-import { buildRunRequest, mcpResultFromToolMessage, validateContent } from './request.js';
+import { buildRunRequest, compactionRequest, mcpResultFromToolMessage, validateContent } from './request.js';
 import { CursorRun } from './session.js';
 
 export function canonical(value) {
@@ -123,13 +123,20 @@ export function createAdapterClass(Base) {
     async *stream(options) {
       const signal = options.signal;
       const auxiliary = ['session-title', 'compaction'].includes(options.purpose);
+      const compaction = options.purpose === 'compaction';
       if (auxiliary && options.maxTokens !== undefined && this.boundedAuxiliaryStream) {
         yield* this.boundedAuxiliaryStream(options); return;
       }
+      if (compaction && options.maxTokens !== undefined && (!Number.isSafeInteger(options.maxTokens) || options.maxTokens <= 0)) {
+        yield finishFor(failure('DSH compaction requested an invalid output-token cap.', 'UNSUPPORTED_OPTION'), signal);
+        return;
+      }
       for (const control of ['temperature', 'maxTokens', 'stop']) if (options[control] !== undefined) {
+        // Native compaction accepts maxTokens as guidance plus a post-run usage check; it is never a wire control.
+        if (control === 'maxTokens' && compaction) continue;
         yield finishFor(failure(control === 'maxTokens' && auxiliary
-          ? 'Cursor exposes no output-token cap. Configure auxiliaryProvider/auxiliaryModel, or choose a title/compaction model that supports maxTokens.'
-          : `The Cursor bridge does not support the DSH ${control} control.`, 'UNSUPPORTED_OPTION'));
+          ? 'Cursor has no verified native output-token cap for titles. Configure auxiliaryProvider/auxiliaryModel, or choose a DSH title provider that supports maxTokens.'
+          : `The Cursor bridge does not support the DSH ${control} control.`, 'UNSUPPORTED_OPTION'), signal);
         return;
       }
       const key = options.purpose ? undefined : options.sessionId;
@@ -158,7 +165,8 @@ export function createAdapterClass(Base) {
           const { access } = await this.tokens.accessToken(signal);
           signal?.throwIfAborted();
           if (epoch !== this.epoch || this.disposed) throw failure('Cursor authorization changed before dispatch.', 'REGISTRATION_DISPOSED');
-          const built = buildRunRequest(options, route, { conversationId: randomUUID() });
+          const dispatch = compaction ? compactionRequest(options) : options;
+          const built = buildRunRequest(dispatch, route, { conversationId: randomUUID() });
           run = this.createRun({ access, built, model: options.model, effort: options.reasoningEffort });
           run.onReauth = () => this.tokens.onReauth?.(access);
         }
@@ -172,6 +180,17 @@ export function createAdapterClass(Base) {
             const end = close(); if (end) yield end;
             if (error?.clean) {
               if (!sawOutput) throw failure('Cursor completed without visible output.', 'EMPTY_RESPONSE');
+              if (compaction && options.maxTokens !== undefined) {
+                // Cursor's outputTokens includes reasoning tokens (verified against captured turnEnded frames),
+                // so it is comparable to DSH's output cap. Fail closed: never land an unverified/truncated summary.
+                const used = usage?.outputTokens;
+                if (!Number.isSafeInteger(used) || used < 0) {
+                  throw failure('Cursor did not report output tokens, so the compaction output cap could not be verified; the summary was discarded.', 'UNSUPPORTED_OPTION');
+                }
+                if (used > options.maxTokens) {
+                  throw failure(`Cursor compaction produced ${used} output tokens, over the requested cap of ${options.maxTokens}; the summary was discarded, not truncated.`, 'UNSUPPORTED_OPTION');
+                }
+              }
               if (usage) yield { type: 'usage', usage };
               yield { type: 'finish', reason: { kind: 'stop' } };
               return;
