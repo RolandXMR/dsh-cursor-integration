@@ -3,6 +3,7 @@ import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typer
 // BEGIN CURSOR REMOTE CONTRACT — keep byte-identical to the Client factory.
 const REMOTE_NAMESPACE = 'cursorIntegration';
 const UI_METHODS = ['status', 'start', 'cancel', 'refresh', 'signOut'];
+const MAX_CENTS = 1_000_000_000_000;
 function parseAttemptId(value) {
   if (typeof value !== 'string' || !value || value.length > 128) throw new TypeError('Invalid Cursor attempt ID.');
   return value;
@@ -23,6 +24,10 @@ function parseUiModel(value) {
     if (!model.efforts.includes(value.defaultEffort)) throw new TypeError('Invalid Cursor default effort.');
     model.defaultEffort = value.defaultEffort;
   }
+  if (value.spentCents !== undefined) {
+    if (!Number.isSafeInteger(value.spentCents) || value.spentCents < 0 || value.spentCents > MAX_CENTS) throw new TypeError('Invalid Cursor model spend.');
+    model.spentCents = value.spentCents;
+  }
   return model;
 }
 function parseUiStatus(value) {
@@ -33,6 +38,18 @@ function parseUiStatus(value) {
   if (value.models !== undefined) {
     if (!Array.isArray(value.models) || value.models.length !== value.modelCount) throw new TypeError('Invalid Cursor model roster.');
     status.models = value.models.map(parseUiModel);
+  }
+  if (value.usage !== undefined) {
+    const usage = value.usage;
+    if (!usage || typeof usage !== 'object' || Array.isArray(usage) || !Number.isSafeInteger(usage.spentCents) || usage.spentCents < 0 || usage.spentCents > MAX_CENTS
+        || !Number.isSafeInteger(usage.start) || !Number.isSafeInteger(usage.end) || usage.start <= 0 || usage.end <= usage.start
+        || (usage.limitCents !== undefined && (!Number.isSafeInteger(usage.limitCents) || usage.limitCents <= 0 || usage.limitCents > MAX_CENTS))) throw new TypeError('Invalid Cursor usage.');
+    status.usage = { spentCents: usage.spentCents, start: usage.start, end: usage.end,
+      ...(usage.limitCents !== undefined ? { limitCents: usage.limitCents } : {}) };
+  }
+  if (value.usageUnavailable !== undefined) {
+    if (typeof value.usageUnavailable !== 'boolean') throw new TypeError('Invalid Cursor usage status.');
+    status.usageUnavailable = value.usageUnavailable;
   }
   if (value.attemptId !== undefined) status.attemptId = parseAttemptId(value.attemptId);
   for (const field of ['error', 'email']) if (value[field] !== undefined) {

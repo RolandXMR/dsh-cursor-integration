@@ -47,13 +47,13 @@ const CURSOR_ERROR_CODES = new Map([
   ['ERROR_AUTH_TOKEN_NOT_FOUND', 'INVALID_CREDENTIAL'], ['ERROR_AUTH_TOKEN_EXPIRED', 'INVALID_CREDENTIAL'],
   ['ERROR_BAD_API_KEY', 'INVALID_CREDENTIAL'], ['ERROR_UNAUTHORIZED', 'AUTH'], ['ERROR_NOT_HIGH_ENOUGH_PERMISSIONS', 'AUTH'],
   ['ERROR_PRO_USER_ONLY', 'AUTH'], ['ERROR_FREE_USER_USAGE_LIMIT', 'QUOTA'], ['ERROR_PRO_USER_USAGE_LIMIT', 'QUOTA'],
-  ['ERROR_RESOURCE_EXHAUSTED', 'QUOTA'], ['ERROR_FREE_USER_RATE_LIMIT_EXCEEDED', 'RATE_LIMIT'],
+  ['ERROR_RESOURCE_EXHAUSTED', 'RATE_LIMIT'], ['ERROR_FREE_USER_RATE_LIMIT_EXCEEDED', 'RATE_LIMIT'],
   ['ERROR_PRO_USER_RATE_LIMIT_EXCEEDED', 'RATE_LIMIT'], ['ERROR_GENERIC_RATE_LIMIT_EXCEEDED', 'RATE_LIMIT'],
   ['ERROR_BAD_MODEL_NAME', 'UNKNOWN_MODEL'], ['ERROR_MAX_TOKENS', 'CONTEXT_WINDOW_EXCEEDED'],
   ['ERROR_OUTDATED_CLIENT', 'CLIENT_UPGRADE_REQUIRED'], ['ERROR_TIMEOUT', 'TIMEOUT'], ['ERROR_BAD_REQUEST', 'INVALID_REQUEST'],
 ]);
 const CONNECT_CODES = new Map([
-  ['unauthenticated', 'INVALID_CREDENTIAL'], ['permission_denied', 'AUTH'], ['resource_exhausted', 'QUOTA'], ['not_found', 'UNKNOWN_MODEL'],
+  ['unauthenticated', 'INVALID_CREDENTIAL'], ['permission_denied', 'AUTH'], ['resource_exhausted', 'RATE_LIMIT'], ['not_found', 'UNKNOWN_MODEL'],
   ['invalid_argument', 'INVALID_REQUEST'], ['deadline_exceeded', 'TIMEOUT'], ['unavailable', 'SERVER'], ['internal', 'SERVER'],
   ['canceled', 'ABORTED'], ['failed_precondition', 'INVALID_REQUEST'],
 ]);
@@ -79,8 +79,9 @@ export function classifyEndStream(payload) {
   const serverMessage = typeof error.message === 'string' ? error.message.trim() : '';
   // Some Connect trailers omit Cursor's enum. Require explicit context-limit wording so quota stays quota.
   const overflow = /\bcontext[\s_-](?:window|length)[\s_-](?:is[\s_-])?(?:exceeded|overflow)|\b(?:maximum|max) (?:allowed )?context (?:length|window)|\b(?:input|prompt|request) (?:is )?too (?:long|large) for (?:the |this )?(?:model(?:'s)? )?context\b/iu.test(serverMessage);
+  const accountQuota = /\baccount usage limit reached\b|\b(?:monthly|account) (?:spend(?:ing)?|quota) limit (?:reached|exceeded)\b/iu.test(serverMessage);
   const code = named ? CURSOR_ERROR_CODES.get(named)
-    : overflow ? 'CONTEXT_WINDOW_EXCEEDED' : CONNECT_CODES.get(error.code) ?? 'SERVER';
+    : overflow ? 'CONTEXT_WINDOW_EXCEEDED' : accountQuota ? 'QUOTA' : CONNECT_CODES.get(error.code) ?? 'SERVER';
   const generic = !serverMessage || /^(?:error|unknown error|internal error)$/iu.test(serverMessage);
   const message = generic ? GENERIC_MESSAGES[code] ?? 'Cursor ended the request with an error.' : `Cursor: ${serverMessage.slice(0, 500)}`;
   return failure(message, code, { connectCode: error.code, cursorError: named, ...(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL'].includes(code) ? { reauth: true } : {}) });
@@ -139,7 +140,7 @@ export class AgentRun {
       const status = trailers['grpc-status'];
       if (!status || status === '0') return;
       if (status === '16') this.#end(failure(GENERIC_MESSAGES.INVALID_CREDENTIAL, 'INVALID_CREDENTIAL', { reauth: true }));
-      else this.#end(failure(`Cursor ended the request (gRPC ${status}).`, status === '8' ? 'QUOTA' : status === '7' ? 'AUTH' : 'SERVER'));
+      else this.#end(failure(`Cursor ended the request (gRPC ${status}).`, status === '8' ? 'RATE_LIMIT' : status === '7' ? 'AUTH' : 'SERVER'));
     });
     this.#request.on('end', () => this.#end());
     this.#request.on('error', error => this.#end(failure('Cursor stream failed.', 'TRANSPORT', { cause: error })));

@@ -78,18 +78,22 @@ export function richCatalog(available, defaultModel) {
     const onlyMax = [...lanes.values()].every(lane => lane.maxMode);
     for (const lane of lanes.values()) {
       const suffixes = [];
+      const labels = [];
       for (const parameter of lane.dimensions) {
         // Boolean lanes are named by their `true` side regardless of variant order (OMP `cursorLaneId`).
         if (parameter.value === 'false') continue;
-        if (parameter.value === 'true') { suffixes.push(slug(parameter.id)); continue; }
+        if (parameter.value === 'true') { suffixes.push(slug(parameter.id)); labels.push(slug(parameter.id).replace(/-/gu, ' ')); continue; }
         if (parameter.value === defaults.get(parameter.id)) continue;
-        suffixes.push(parameter.id === 'context' ? slug(parameter.value) : `${slug(parameter.id)}-${slug(parameter.value)}`);
+        const suffix = parameter.id === 'context' ? slug(parameter.value) : `${slug(parameter.id)}-${slug(parameter.value)}`;
+        suffixes.push(suffix);
+        // MAX lanes are named like TRAE's "<model> Max": the MAX context size stays in metadata, not the name.
+        if (!(lane.maxMode && parameter.id === 'context')) labels.push(suffix.replace(/-/gu, ' '));
       }
       if (lane.maxMode && !onlyMax) suffixes.push('max-mode');
       let id = [baseId, ...suffixes.filter(Boolean)].join('-');
       for (let n = 2; claimed.has(id); n++) id = `${[baseId, ...suffixes].join('-')}-${n}`;
       claimed.add(id);
-      const labels = suffixes.map(suffix => suffix.replace(/-/gu, ' '));
+      const baseLabel = labels.length ? `${baseName} (${labels.join(', ')})` : baseName;
       const routes = {}; const efforts = [];
       for (const entry of lane.entries) {
         const effort = entry.effort ?? '';
@@ -102,7 +106,7 @@ export function richCatalog(available, defaultModel) {
       const context = lane.maxMode ? details.contextTokenLimitForMaxMode ?? details.contextTokenLimit : details.contextTokenLimit;
       const defaultSlug = text(defaultModel?.modelId);
       models.push({
-        id, name: labels.length ? `${baseName} (${labels.join(', ')})` : baseName,
+        id, name: lane.maxMode ? `${baseLabel} Max` : baseLabel,
         ...(text(details.tagline) ? { description: text(details.tagline).slice(0, 300) } : {}),
         ...(Number.isSafeInteger(context) && context > 0 ? { contextWindow: context } : {}),
         efforts, ...(preferred?.effort && efforts.includes(preferred.effort) ? { defaultEffort: preferred.effort } : {}),
@@ -154,7 +158,12 @@ export async function discoverModels(options, accessToken, { fetchImpl = fetch, 
   const rich = richCatalog(available, defaultModel);
   // Retain usable slugs the rich roster does not describe, so schema drift cannot hide a model.
   const represented = new Set(rich.flatMap(model => [model.id, ...Object.values(model.routes).flatMap(route => [route.modelId, route.detailsId])]));
-  for (const model of available.models ?? []) for (const alias of [...(model.legacySlugs ?? []), ...(model.idAliases ?? [])]) represented.add(alias);
+  for (const model of available.models ?? []) {
+    // The authoritative roster may intentionally exclude a hidden or blocked model.
+    // Do not reintroduce its base id through the legacy discovery response.
+    represented.add(text(model.name));
+    for (const alias of [...(model.legacySlugs ?? []), ...(model.idAliases ?? [])]) represented.add(alias);
+  }
   return sortCatalog([...rich, ...legacy.filter(model => !represented.has(model.id))]);
 }
 

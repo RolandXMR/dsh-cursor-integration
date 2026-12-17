@@ -7,6 +7,7 @@ window.__ModuleLoader__.load({
     // BEGIN CURSOR REMOTE CONTRACT — keep byte-identical to the Client factory.
     const REMOTE_NAMESPACE = 'cursorIntegration';
     const UI_METHODS = ['status', 'start', 'cancel', 'refresh', 'signOut'];
+    const MAX_CENTS = 1_000_000_000_000;
     function parseAttemptId(value) {
       if (typeof value !== 'string' || !value || value.length > 128) throw new TypeError('Invalid Cursor attempt ID.');
       return value;
@@ -27,6 +28,10 @@ window.__ModuleLoader__.load({
         if (!model.efforts.includes(value.defaultEffort)) throw new TypeError('Invalid Cursor default effort.');
         model.defaultEffort = value.defaultEffort;
       }
+      if (value.spentCents !== undefined) {
+        if (!Number.isSafeInteger(value.spentCents) || value.spentCents < 0 || value.spentCents > MAX_CENTS) throw new TypeError('Invalid Cursor model spend.');
+        model.spentCents = value.spentCents;
+      }
       return model;
     }
     function parseUiStatus(value) {
@@ -37,6 +42,18 @@ window.__ModuleLoader__.load({
       if (value.models !== undefined) {
         if (!Array.isArray(value.models) || value.models.length !== value.modelCount) throw new TypeError('Invalid Cursor model roster.');
         status.models = value.models.map(parseUiModel);
+      }
+      if (value.usage !== undefined) {
+        const usage = value.usage;
+        if (!usage || typeof usage !== 'object' || Array.isArray(usage) || !Number.isSafeInteger(usage.spentCents) || usage.spentCents < 0 || usage.spentCents > MAX_CENTS
+            || !Number.isSafeInteger(usage.start) || !Number.isSafeInteger(usage.end) || usage.start <= 0 || usage.end <= usage.start
+            || (usage.limitCents !== undefined && (!Number.isSafeInteger(usage.limitCents) || usage.limitCents <= 0 || usage.limitCents > MAX_CENTS))) throw new TypeError('Invalid Cursor usage.');
+        status.usage = { spentCents: usage.spentCents, start: usage.start, end: usage.end,
+          ...(usage.limitCents !== undefined ? { limitCents: usage.limitCents } : {}) };
+      }
+      if (value.usageUnavailable !== undefined) {
+        if (typeof value.usageUnavailable !== 'boolean') throw new TypeError('Invalid Cursor usage status.');
+        status.usageUnavailable = value.usageUnavailable;
       }
       if (value.attemptId !== undefined) status.attemptId = parseAttemptId(value.attemptId);
       for (const field of ['error', 'email']) if (value[field] !== undefined) {
@@ -74,10 +91,11 @@ window.__ModuleLoader__.load({
         forbidden: 'Reopen the authenticated DSH page to use account controls.',
         failed: 'Could not complete the request. Check the network and retry.',
         needsModels: 'No models loaded. Refresh to try again.', cancelled: 'Sign-in cancelled.', open: 'Open sign-in page',
-        intro: 'Uses your Cursor subscription. Models come from your account; DSH runs every tool with its own approvals.',
         models: 'Models', context: 'Context', reasoning: 'Reasoning', defaultBadge: 'Default', account: 'Account',
         notReported: 'Not reported', noControl: 'Fixed', cursorContext: 'Context window reported by Cursor',
         cursorReasoning: 'Choose it under Effort in the DSH model picker',
+        spent: 'Spent', spentTitle: 'Dollars charged in the current billing cycle', noUsage: 'No usage this cycle',
+        resets: 'Resets', usageUnavailable: 'Usage could not be loaded. Try Refresh.', defaultEffort: 'Default effort',
       },
       zh: {
         nav: 'Cursor', title: 'Cursor', login: '登录', switchAccount: '切换账号', signOut: '退出登录', cancel: '取消',
@@ -86,10 +104,11 @@ window.__ModuleLoader__.load({
         forbidden: '请重新打开已认证的 DSH 页面进行账号操作。',
         failed: '请求未完成，请检查网络后重试。',
         needsModels: '尚未加载模型，请刷新重试。', cancelled: '登录已取消。', open: '打开登录页面',
-        intro: '使用你的 Cursor 订阅。模型来自你的账号；所有工具由 DSH 执行并遵循 DSH 的审批。',
         models: '模型', context: '上下文', reasoning: '推理强度', defaultBadge: '默认', account: '账号',
         notReported: '未提供', noControl: '固定', cursorContext: 'Cursor 返回的上下文窗口',
         cursorReasoning: '可在 DSH 模型选择器的“推理强度”中选择',
+        spent: 'Spent', spentTitle: '当前计费周期扣除的美元', noUsage: '本周期无用量',
+        resets: '重置时间', usageUnavailable: '暂时无法读取用量，请刷新重试。', defaultEffort: '默认推理强度',
       },
     };
     const css = `
@@ -103,8 +122,11 @@ window.__ModuleLoader__.load({
 .cp-status[data-tone="bad"]{--cp-tone:var(--cp-bad)}
 .cp-status[data-tone]{color:color-mix(in srgb,var(--cp-tone) 70%,var(--cp-ink));background:color-mix(in srgb,var(--cp-tone) 8%,var(--cp-surface));border-color:color-mix(in srgb,var(--cp-tone) 45%,var(--cp-surface))}
 .cp-dot{width:6px;height:6px;flex:none;border-radius:50%;background:currentColor}
-.cp-intro{margin:12px 0 0;color:var(--cp-secondary)}
-.cp-account{margin:6px 0 0;color:var(--cp-muted);font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.cp-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:16px 0 0}
+.cp-fact{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--cp-border);border-radius:var(--dsw-radius-md,12px);background:var(--cp-surface)}
+.cp-fact dt{margin:0;color:var(--cp-muted);font-size:12px;line-height:18px}
+.cp-fact dd{margin:2px 0 0;color:var(--cp-ink);font-size:14px;line-height:20px;font-weight:500;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.cp-note{margin:8px 0 0;color:var(--cp-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere}
 .cp-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:16px}
 .cp-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:32px;padding:5px 11px;border:1px solid var(--cp-border);border-radius:8px;background:var(--cp-surface);color:var(--cp-ink);font:500 13px/20px var(--dsw-font-family,system-ui,sans-serif);text-decoration:none;cursor:pointer}
 .cp-btn:hover:not(:disabled){background:var(--cp-hover)}
@@ -117,22 +139,31 @@ window.__ModuleLoader__.load({
 .cp-msg svg{flex:none;margin-top:2px}
 .cp-msg p{margin:0;overflow-wrap:anywhere}
 .cp-msg-extra{display:block;margin-top:3px;font-size:12px;line-height:18px}
-.cp-skeleton{display:grid;gap:10px;margin-top:20px}
-.cp-skeleton>span:not(.cp-sr){height:32px;border-radius:6px;background:var(--cp-hover)}
+.cp-skeleton{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:16px 0 0}
+.cp-skeleton>span:not(.cp-sr){height:62px;border-radius:var(--dsw-radius-md,12px);background:var(--cp-hover)}
 .cp-models{margin-top:24px}
 .cp-model-heading{display:flex;align-items:center;gap:8px;margin:0 0 12px;font-size:13px;line-height:20px;font-weight:600}
 .cp-count{font-weight:400;font-size:12px;color:var(--cp-muted);font-variant-numeric:tabular-nums}
-.cp-columns,.cp-model-row{display:grid;grid-template-columns:minmax(0,1fr) 78px minmax(0,150px);align-items:center;gap:12px}
+.cp-columns,.cp-model-summary{display:grid;grid-template-columns:minmax(0,1fr) 78px 96px 12px;align-items:center;gap:12px}
 .cp-columns{padding:0 12px 8px;color:var(--cp-muted);font-size:12px;line-height:18px}
 .cp-columns>span:not(:first-child){text-align:right}
-.cp-model-row{margin-top:8px;padding:10px 12px;border:1px solid var(--cp-border);border-radius:var(--dsw-radius-md,12px)}
+.cp-model{margin-top:8px;border:1px solid var(--cp-border);border-radius:var(--dsw-radius-md,12px);background:var(--cp-surface)}
+.cp-model:hover,.cp-model[open]{border-color:color-mix(in srgb,var(--cp-ink) 38%,var(--cp-surface))}
+.cp-model-summary{padding:11px 12px;list-style:none;cursor:pointer;border-radius:11px}
+.cp-model-summary::-webkit-details-marker{display:none}
+.cp-model-summary:hover,.cp-model[open]>.cp-model-summary{background:var(--cp-hover)}
+.cp-model[open]>.cp-model-summary{border-radius:11px 11px 0 0;border-bottom:1px solid var(--cp-border)}
 .cp-model-name{min-width:0;font-weight:500;overflow-wrap:anywhere}
 .cp-badge{display:inline-block;margin-left:8px;padding:0 6px;border:1px solid var(--cp-border);border-radius:6px;color:var(--cp-muted);font-size:11px;line-height:16px;font-weight:500;vertical-align:1px}
 .cp-model-number{text-align:right;color:var(--cp-secondary);font-variant-numeric:tabular-nums;white-space:nowrap}
-.cp-model-efforts{text-align:right;color:var(--cp-muted);font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.cp-chevron{display:flex;justify-content:flex-end;color:var(--cp-muted)}
+.cp-model[open] .cp-chevron svg{transform:rotate(90deg)}
+.cp-model-details{display:grid;grid-template-columns:minmax(96px,auto) minmax(0,1fr);gap:7px 16px;margin:0;padding:12px 12px 16px;font-size:12px;line-height:18px}
+.cp-model-details dt{margin:0;color:var(--cp-muted)}
+.cp-model-details dd{margin:0;color:var(--cp-secondary);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .cp [data-spin="true"] svg{animation:cp-spin .8s linear infinite}
 .cp-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
-@container (max-width:420px){.cp-columns,.cp-model-row{grid-template-columns:minmax(0,1fr) 56px}.cp-columns>span:last-child,.cp-model-efforts{display:none}.cp-title{font-size:15px}}
+@container (max-width:480px){.cp-facts,.cp-skeleton{grid-template-columns:minmax(0,1fr)}.cp-columns,.cp-model-summary{grid-template-columns:minmax(0,1fr) 52px 72px 10px;gap:6px}.cp-model-summary{padding:10px 8px}.cp-model-number{font-size:11px}.cp-model-details{grid-template-columns:92px minmax(0,1fr)}.cp-title{font-size:15px}}
 @keyframes cp-spin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.cp [data-spin="true"] svg{animation:none}}
 `;
@@ -141,6 +172,7 @@ window.__ModuleLoader__.load({
       info: ['M12 3a9 9 0 100 18 9 9 0 000-18z', 'M12 11v5', 'M12 8v.01'],
       external: ['M14 4h6v6', 'M20 4l-9 9', 'M18 14v5H5V6h5'],
       spinner: ['M12 3a9 9 0 019 9'],
+      chevron: ['M9 5l7 7-7 7'],
     };
     function icon(name, size = 16) {
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', focusable: 'false' },
@@ -159,17 +191,33 @@ window.__ModuleLoader__.load({
       return String(value);
     }
     const EFFORT_LABELS = { off: 'off', none: 'none', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
+    const effortLabel = effort => EFFORT_LABELS[effort] ?? effort;
+    function formatMoney(cents) {
+      return `$${(cents / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    }
+    function formatSpent(usage) {
+      const total = usage.limitCents ? ` / ${formatMoney(usage.limitCents)} (${Math.round(usage.spentCents / usage.limitCents * 100)}%)` : '';
+      return `${formatMoney(usage.spentCents)}${total}`;
+    }
     function ModelList({ models, t }) {
+      const field = (label, value, title) => [h('dt', { key: `${label}-label`, title }, label), h('dd', { key: `${label}-value` }, value)];
+      const number = (label, value, title) => h('span', { className: 'cp-model-number', title }, h('span', { className: 'cp-sr' }, `${label}: `), value);
       return h('div', { className: 'cp-models' },
         h('h3', { className: 'cp-model-heading' }, t('models'), h('span', { className: 'cp-count' }, models.length)),
-        h('div', { className: 'cp-columns', 'aria-hidden': 'true' }, h('span', null), h('span', null, t('context')), h('span', null, t('reasoning'))),
-        models.map(model => h('div', { className: 'cp-model-row', key: model.id, title: model.id },
-          h('span', { className: 'cp-model-name' }, model.name, model.isDefault ? h('span', { className: 'cp-badge' }, t('defaultBadge')) : null),
-          h('span', { className: 'cp-model-number', title: t('cursorContext') }, h('span', { className: 'cp-sr' }, `${t('context')}: `), formatTokens(model.contextWindow)),
-          h('span', { className: 'cp-model-efforts', title: t('cursorReasoning') }, h('span', { className: 'cp-sr' }, `${t('reasoning')}: `),
-            model.efforts.length ? model.efforts.map(effort => EFFORT_LABELS[effort] ?? effort).join(' · ') : t('noControl')))));
+        h('div', { className: 'cp-columns', 'aria-hidden': 'true' }, h('span', null, t('models')), h('span', null, t('context')), h('span', { title: t('spentTitle') }, t('spent')), h('span', null)),
+        models.map(model => h('details', { className: 'cp-model', key: model.id },
+          h('summary', { className: 'cp-model-summary' },
+            h('span', { className: 'cp-model-name', title: model.id }, model.name, model.isDefault ? h('span', { className: 'cp-badge' }, t('defaultBadge')) : null),
+            number(t('context'), formatTokens(model.contextWindow), t('cursorContext')),
+            number(t('spent'), model.spentCents === undefined ? '—' : formatMoney(model.spentCents), t('spentTitle')),
+            h('span', { className: 'cp-chevron' }, icon('chevron', 12))),
+          h('dl', { className: 'cp-model-details' },
+            field(t('context'), model.contextWindow ? `${model.contextWindow.toLocaleString()} tokens` : t('notReported'), t('cursorContext')),
+            field(t('spent'), model.spentCents === undefined ? t('noUsage') : formatMoney(model.spentCents), t('spentTitle')),
+            field(t('reasoning'), model.efforts.length ? model.efforts.map(effortLabel).join(' · ') : t('noControl'), t('cursorReasoning')),
+            model.defaultEffort ? field(t('defaultEffort'), effortLabel(model.defaultEffort), t('cursorReasoning')) : null))));
     }
-    function Panel({ remote, t }) {
+    function Panel({ remote, t, formatDate }) {
       const [status, setStatus] = React.useState();
       const [busy, setBusy] = React.useState(false);
       const [error, setError] = React.useState('');
@@ -232,6 +280,10 @@ window.__ModuleLoader__.load({
       else if (status?.state === 'cancelled') message = { icon: 'info', main: t('cancelled') };
       const tone = !status ? (error ? 'bad' : undefined) : pending ? undefined : configured ? 'good' : 'bad';
       const statusLabel = !status ? t(error ? 'unavailableShort' : 'loading') : pending ? t('pending') : configured ? t('connected') : t('disconnected');
+      const facts = [
+        ...(configured && status?.email ? [{ key: 'account', label: t('account'), value: status.email }] : []),
+        ...(configured && !pending && status?.usage ? [{ key: 'spent', label: t('spent'), value: formatSpent(status.usage), title: `${t('resets')} ${formatDate(status.usage.end, { month: 'short', day: 'numeric' })}` }] : []),
+      ];
       return h('section', { className: 'cp', 'aria-label': t('title'), 'aria-busy': busy || (!status && !error) },
         h('style', null, css),
         h('header', { className: 'cp-head' },
@@ -239,8 +291,9 @@ window.__ModuleLoader__.load({
           h('h2', { className: 'cp-title' }, t('title')),
           h('span', { className: 'cp-status', 'data-tone': tone, role: 'status', 'aria-live': 'polite' },
             pending ? h('span', { 'data-spin': 'true' }, icon('spinner', 13)) : h('span', { className: 'cp-dot', 'aria-hidden': 'true' }), statusLabel)),
-        h('p', { className: 'cp-intro' }, t('intro')),
-        configured && status?.email ? h('p', { className: 'cp-account' }, `${t('account')}: ${status.email}`) : null,
+        facts.length ? h('dl', { className: 'cp-facts' }, facts.map(fact => h('div', { className: 'cp-fact', key: fact.key, title: fact.title },
+          h('dt', null, fact.label), h('dd', null, fact.value)))) : null,
+        configured && !pending && status?.usageUnavailable ? h('p', { className: 'cp-note', role: 'status' }, t('usageUnavailable')) : null,
         !status && !error ? h('div', { className: 'cp-skeleton', role: 'status', 'aria-live': 'polite' }, h('span', { className: 'cp-sr' }, t('loading')), h('span', null), h('span', null)) : null,
         message ? h('div', { className: 'cp-msg', 'data-tone': message.tone, role: message.role || 'status', 'aria-live': 'polite' },
           icon(message.icon, 16), h('p', null, message.main, message.extra ? h('span', { className: 'cp-msg-extra' }, message.extra) : null)) : null,
@@ -258,11 +311,16 @@ window.__ModuleLoader__.load({
       async apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, dictionaries));
         const t = ctx.locale.bind(NS);
+        // Dates follow the DSH UI language rather than the browser's.
+        const formatDate = (date, options) => {
+          try { return new Date(date).toLocaleDateString(ctx.locale.getSnapshot?.().active, options); }
+          catch { return new Date(date).toLocaleDateString(undefined, options); }
+        };
         await ctx.remote.$mount(UI_REMOTE);
         ctx.inject([`remote.${REMOTE_NAMESPACE}`], uiCtx => {
           const remote = uiCtx.remote[REMOTE_NAMESPACE];
-          uiCtx.slots.inject('settings.section', () => uiCtx.slots.register({ name: 'settings.section', id: 'cursor-integration', order: 20, label: () => t('nav'), locale: NS, inject: () => ({ remote, t }) }, Panel));
-          uiCtx.slots.inject('settings.models.provider-card', () => uiCtx.slots.register({ name: 'settings.models.provider-card', key: 'cursor-integration', locale: NS }, () => h(Panel, { remote, t })));
+          uiCtx.slots.inject('settings.section', () => uiCtx.slots.register({ name: 'settings.section', id: 'cursor-integration', order: 20, label: () => t('nav'), locale: NS, inject: () => ({ remote, t, formatDate }) }, Panel));
+          uiCtx.slots.inject('settings.models.provider-card', () => uiCtx.slots.register({ name: 'settings.models.provider-card', key: 'cursor-integration', locale: NS }, () => h(Panel, { remote, t, formatDate })));
         });
       },
     };

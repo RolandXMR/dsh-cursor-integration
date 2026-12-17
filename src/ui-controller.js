@@ -1,40 +1,62 @@
 import { randomUUID } from 'node:crypto';
 import { PROVIDER, failure } from './options.js';
 import { REAUTH_RECORD, matchesGrant } from './auth.js';
+import { projectUsage } from './usage.js';
 
-export function projectModels(catalog) {
-  return catalog.slice(0, 256).map(model => ({
-    id: model.id.slice(0, 256), name: model.name.slice(0, 256),
-    ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
-    efforts: model.efforts.slice(0, 16),
-    ...(model.defaultEffort ? { defaultEffort: model.defaultEffort } : {}),
-    isDefault: model.isDefault === true,
-  }));
+export function projectModels(catalog, usage) {
+  return catalog.slice(0, 256).map(model => {
+    const spent = usage?.models?.[model.id];
+    return {
+      id: model.id.slice(0, 256), name: model.name.slice(0, 256),
+      ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+      efforts: model.efforts.slice(0, 16),
+      ...(model.defaultEffort ? { defaultEffort: model.defaultEffort } : {}),
+      isDefault: model.isDefault === true,
+      ...(spent ? { spentCents: Math.round(spent) } : {}),
+    };
+  });
 }
 
 /** User-only account controls over the registered DSH authorization flow. Token values never leave Host. */
 export function createUiController({ authorization, credentials, key, adapter, onCatalog = () => {} }) {
   let attempt;
+  let disposed = false;
   const status = async () => {
     let record = await credentials.readRecord(key);
+    const subject = record?.payload?.subject; const epoch = adapter.epoch; const initialAttempt = attempt;
     let configured = matchesGrant(record);
-    let catalogError;
-    if (configured && attempt?.state !== 'pending' && !adapter.catalog.length) {
-      try { await adapter.listModels(PROVIDER); if (!adapter.catalog.length) catalogError = 'Signed in, but no Cursor models were loaded. Try Refresh.'; }
-      catch { catalogError = 'Signed in, but the Cursor model catalog could not be loaded. Try Refresh.'; }
+    let catalogError; let report;
+    if (configured && attempt?.state !== 'pending') {
+      // The catalog and the spend report are independent reads, so they load together.
+      const results = await Promise.all([
+        adapter.catalog.length ? undefined : adapter.listModels(PROVIDER).then(
+          () => { if (!adapter.catalog.length) catalogError = 'Signed in, but no Cursor models were loaded. Try Refresh.'; },
+          () => { catalogError = 'Signed in, but the Cursor model catalog could not be loaded. Try Refresh.'; }),
+        // Usage is optional: the card reports it as unavailable instead of failing the account status.
+        adapter.readUsage ? adapter.readUsage().catch(() => undefined) : undefined,
+      ]);
+      report = results[1];
       // Discovery may have refreshed or retired the grant; report the record as it is now.
       record = await credentials.readRecord(key);
       configured = matchesGrant(record);
     }
+    if (disposed || attempt !== initialAttempt || adapter.epoch !== epoch || record?.payload?.subject !== subject) {
+      return { configured, state: attempt?.state ?? (configured ? 'authorized' : 'idle'), models: [], modelCount: 0 };
+    }
     const email = configured ? record?.payload?.email : undefined;
-    const models = configured && attempt?.state !== 'pending' ? projectModels(adapter.catalog) : [];
+    const active = configured && attempt?.state !== 'pending';
+    const usage = active && report ? projectUsage(report, adapter.catalog) : undefined;
+    const models = active ? projectModels(adapter.catalog, usage) : [];
     return { configured, state: attempt?.state ?? (configured ? 'authorized' : 'idle'),
       ...(attempt?.id ? { attemptId: attempt.id } : {}), ...(attempt?.notice ? { notice: attempt.notice } : {}),
       ...(attempt?.error ?? catalogError ? { error: attempt?.error ?? catalogError } : {}),
-      ...(email ? { email } : {}), models, modelCount: models.length };
+      ...(email ? { email } : {}), models, modelCount: models.length,
+      ...(usage ? { usage: { spentCents: usage.spentCents, start: usage.start, end: usage.end,
+        ...(usage.limitCents ? { limitCents: usage.limitCents } : {}) } } : active ? { usageUnavailable: true } : {}) };
   };
   return {
     async call(endpoint, payload = {}) {
+      if (disposed) throw failure('Cursor settings have been disposed.', 'REGISTRATION_DISPOSED');
       if (!payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).some(field => field !== 'attemptId')) {
         throw failure('Invalid Cursor UI request.', 'INVALID_REQUEST');
       }
@@ -69,7 +91,9 @@ export function createUiController({ authorization, credentials, key, adapter, o
       }
       if (endpoint === 'refresh') {
         if (attempt?.state === 'pending') throw failure('Wait for sign-in to finish before refreshing.', 'INVALID_REQUEST');
-        await adapter.refreshCatalog({ force: true }); onCatalog();
+        // The catalog and the spend report are independent reads, so they refresh together.
+        await Promise.all([adapter.refreshCatalog({ force: true }), adapter.readUsage ? adapter.readUsage({ force: true }).catch(() => {}) : undefined]);
+        onCatalog();
         if (attempt) attempt.error = undefined;
         return status();
       }
@@ -81,6 +105,6 @@ export function createUiController({ authorization, credentials, key, adapter, o
       }
       throw failure('Unknown Cursor UI action.', 'INVALID_REQUEST');
     },
-    dispose() { attempt?.controller.abort(); authorization.cancel(key); },
+    dispose() { disposed = true; if (attempt?.state === 'pending') { attempt.controller.abort(); authorization.cancel(key); } },
   };
 }

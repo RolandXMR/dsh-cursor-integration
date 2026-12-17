@@ -24,6 +24,9 @@ test('rich catalog collapses reasoning variants into efforts and keeps lanes sep
   assert.deepEqual(byId['gpt-5'].efforts, ['low', 'high']);
   assert.equal(byId['gpt-5'].defaultEffort, 'high');
   assert.equal(byId['gpt-5'].isDefault, true);
+  assert.equal(byId['gpt-5'].name, 'GPT-5');
+  assert.equal(byId['gpt-5-fast'].name, 'GPT-5 (fast)');
+  assert.equal(byId['gpt-5-max-mode'].name, 'GPT-5 Max');
   assert.equal(byId['gpt-5'].contextWindow, 272000);
   assert.equal(byId['gpt-5-max-mode'].contextWindow, 1000000);
   assert.equal(byId['gpt-5-max-mode'].routes.high.maxMode, true);
@@ -31,6 +34,31 @@ test('rich catalog collapses reasoning variants into efforts and keeps lanes sep
   assert.deepEqual(resolveRoute(byId['gpt-5'], 'low').parameters, [{ id: 'reasoning', value: 'low' }]);
   assert.throws(() => resolveRoute(byId['gpt-5'], 'max'), { code: 'UNSUPPORTED_REASONING_EFFORT' });
   assert.deepEqual(resolveRoute(byId.plain).parameters, []);
+});
+
+test('MAX lanes use a TRAE-style Max suffix instead of a max mode label', () => {
+  const models = richCatalog({ models: [{
+    name: 'gpt-6.1-sol', clientDisplayName: 'GPT-6.1 Sol', supportsAgent: true,
+    contextTokenLimit: 272000, contextTokenLimitForMaxMode: 1000000, parameterDefinitions: [], variants: [
+      variant({ reasoning: 'medium', context: '272k' }, { isDefaultNonMaxConfig: true }),
+      variant({ reasoning: 'medium', context: '272k', fast: 'true' }),
+      variant({ reasoning: 'medium', context: '1m' }, { isMaxMode: true }),
+      variant({ reasoning: 'medium', context: '1m', fast: 'true' }, { isMaxMode: true }),
+    ],
+  }] });
+  assert.deepEqual(Object.fromEntries(models.map(model => [model.id, model.name])), {
+    'gpt-6.1-sol': 'GPT-6.1 Sol',
+    'gpt-6.1-sol-fast': 'GPT-6.1 Sol (fast)',
+    'gpt-6.1-sol-1m-max-mode': 'GPT-6.1 Sol Max',
+    'gpt-6.1-sol-1m-fast-max-mode': 'GPT-6.1 Sol (fast) Max',
+  });
+});
+
+test('Cursor distinguishes temporary resource limits from explicit account quota', () => {
+  const trailer = error => classifyEndStream(Buffer.from(JSON.stringify({ error })));
+  assert.equal(trailer({ code: 'resource_exhausted' }).code, 'RATE_LIMIT');
+  assert.equal(trailer({ code: 'resource_exhausted', details: [{ error: 'ERROR_RESOURCE_EXHAUSTED' }] }).code, 'RATE_LIMIT');
+  assert.equal(trailer({ code: 'resource_exhausted', details: [{ error: 'ERROR_PRO_USER_USAGE_LIMIT' }] }).code, 'QUOTA');
 });
 
 test('discovery: AvailableModels authoritative, 404 falls back to usable models, transient failure returns null', async () => {
@@ -48,6 +76,9 @@ test('discovery: AvailableModels authoritative, 404 falls back to usable models,
   const paths = { usable: '/agent.v1.AgentService/GetUsableModels', available: '/aiserver.v1.AiService/AvailableModels', defaults: '/agent.v1.AgentService/GetDefaultModelForCli' };
   const rich = await discoverModels(options, 't', { fetchImpl: responder({ [paths.usable]: usable, [paths.available]: available, [paths.defaults]: defaults }) });
   assert.deepEqual(rich.map(model => model.id), ['claude-4', 'gpt-5'], 'usable-only slug retained, represented slug folded, default first');
+  const hidden = encode(proto.AvailableModelsResponseSchema, { models: [create(proto.AvailableModelsResponse_ModelDetailsSchema, { name: 'claude-4', isHidden: true })] });
+  const filtered = await discoverModels(options, 't', { fetchImpl: responder({ [paths.usable]: usable, [paths.available]: hidden, [paths.defaults]: defaults }) });
+  assert.equal(filtered.some(model => model.id === 'claude-4'), false, 'legacy discovery cannot resurrect an explicitly hidden base model');
   const legacy = await discoverModels(options, 't', { fetchImpl: responder({ [paths.usable]: usable, [paths.available]: 404, [paths.defaults]: defaults }) });
   assert.deepEqual(legacy.map(model => model.id), ['claude-4', 'gpt-5-high']);
   assert.equal(await discoverModels(options, 't', { fetchImpl: responder({ [paths.usable]: usable, [paths.available]: 503, [paths.defaults]: defaults }) }), null);
@@ -73,6 +104,7 @@ test('run request carries the prompt as the action and history as Cursor turns a
   assert.equal(wire.conversationState.turns.length, 1, 'developer context never opens a Cursor turn');
   const root = wire.conversationState.rootPromptMessagesJson.map(id => JSON.parse(Buffer.from(blobs.get(Buffer.from(id).toString('hex'))).toString()));
   assert.deepEqual(root[0], { role: 'system', content: 'SYS' });
+  assert.equal(JSON.stringify(root).split('SYS').length - 1, 1, 'system instructions are sent once');
   assert.match(root[1].content, /^<rules>/u);
   const call = root.find(entry => entry.role === 'assistant' && entry.content.some(part => part.type === 'tool-call')).content.find(part => part.type === 'tool-call');
   assert.ok(JSON.stringify(root).includes('ctx'), 'developer context still reaches the root prompt');

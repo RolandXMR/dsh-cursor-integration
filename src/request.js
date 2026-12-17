@@ -223,12 +223,12 @@ export function validateContent(messages) {
 }
 
 /**
- * Shape DSH's compaction call for Cursor. The summary must never hand off a tool call, so the
- * DSH tool catalog is dropped (the historical tool calls stay in the replayed transcript).
- * Cursor has no native output cap, so the requested maxTokens is added as guidance to DSH's own
- * final summarization instruction; the adapter verifies the cap against reported usage.
+ * Shape DSH's capped native call (compaction, Timeline report) for Cursor. The response must never
+ * hand off a tool call, so the DSH tool catalog is dropped (the historical tool calls stay in the
+ * replayed transcript). Cursor has no native output cap, so the requested maxTokens is added as
+ * guidance to DSH's own final instruction; the adapter verifies the cap against reported usage.
  */
-export function compactionRequest(options) {
+export function cappedRequest(options) {
   const capHint = Number.isSafeInteger(options.maxTokens) && options.maxTokens > 0
     ? ` Keep your whole output, reasoning included, well under ${options.maxTokens} tokens.`
     : '';
@@ -256,8 +256,10 @@ export function buildRunRequest(options, route, { conversationId = randomUUID(),
   const root = [...systemIds, ...rootPromptEntries(history, blobs)];
   // With history, the server does not rebuild `<rules>` from requestContext; carry it after the system entries.
   const rules = requestRules(options);
-  if (root.length > systemIds.length && rules.length) {
-    root.splice(systemIds.length, 0, storeJson(blobs, { role: 'user', content: `<rules>\n${rules.map(rule => rule.content).join('\n\n')}\n</rules>` }));
+  const toolRule = toolsRule(options.tools);
+  if (root.length > systemIds.length && toolRule) {
+    // System instructions are already present in systemIds; duplicating them here\n+    // makes the actual context larger than the DSH request being measured.
+    root.splice(systemIds.length, 0, storeJson(blobs, { role: 'user', content: `<rules>\n${toolRule}\n</rules>` }));
   }
   const conversationState = create(proto.ConversationStateStructureSchema, { rootPromptMessagesJson: root, turns: conversationTurns(history, blobs) });
   const promptText = prompt ? blocksText(prompt.content).trim() : '';

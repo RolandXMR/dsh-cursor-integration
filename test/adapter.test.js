@@ -106,6 +106,7 @@ test('hands MCP calls to DSH, parks the run, and resumes it with the logged resu
   assert.equal(cursor.runs.length, 1, 'no new request was sent');
   assert.equal(tail.find(chunk => chunk.type === 'text-delta').text, 'Done.');
   assert.equal(tail.at(-1).reason.kind, 'stop');
+  assert.equal(tail.some(chunk => chunk.type === 'usage'), false, 'turn totals must not become a last-step context sample');
 });
 
 test('a compacted history rebuilds a fresh run with logged results and keeps step context out of the action', async () => {
@@ -546,6 +547,70 @@ test('invalid compaction caps fail before any network request', async () => {
   assert.equal(cursor.runs.length, 0);
 });
 
+const reportMessages = () => [system, user('Write a Timeline report for today.')];
+
+async function startReport(overrides = {}) {
+  const setupResult = setup();
+  const request = { provider: 'cursor', model: 'gpt-x', messages: reportMessages(), tools, sessionId: 's', purpose: 'timeline-report', maxTokens: 4096, reasoningEffort: 'high', ...overrides };
+  const done = collect(setupResult.adapter.stream(request));
+  while (!setupResult.cursor.runs.length) await tick();
+  const run = setupResult.cursor.runs[0];
+  const server = setupResult.cursor.server(run);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  return { ...setupResult, run, server, done };
+}
+
+test('DSH Timeline reports run natively on Cursor, tool-free, with cap guidance and verified usage', async () => {
+  const { adapter, run, server, done } = await startReport();
+  const requestMessage = run.sent.find(message => message.message.case === 'runRequest').message.value;
+  const prompt = requestMessage.action.action.value.userMessage.text;
+  assert.match(prompt, /Write a Timeline report for today\./u);
+  assert.match(prompt, /under 4096 tokens/u);
+  assert.equal(requestMessage.requestedModel.modelId, 'gpt-x');
+  assert.deepEqual(requestMessage.requestedModel.parameters.map(({ id, value }) => ({ id, value })), [{ id: 'reasoning', value: 'high' }]);
+  server.exec(7, { case: 'requestContextArgs', value: create(proto.RequestContextArgsSchema, {}) });
+  const reply = (await server.waitFor(message => message.message.case === 'execClientMessage' && message.message.value.id === 7)).message.value;
+  assert.deepEqual(reply.message.value.result.value.requestContext.tools, []);
+  server.text('## Progress');
+  server.turnEnded(2000n, 900n);
+  server.endOk();
+  const chunks = await done;
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.equal(chunks.find(chunk => chunk.type === 'usage').usage.outputTokens, 900);
+  adapter.dispose();
+});
+
+test('a Timeline report over the requested cap fails without truncation', async () => {
+  const { server, done } = await startReport({ maxTokens: 100 });
+  server.text('a very long report');
+  server.turnEnded(10n, 101n);
+  server.endOk();
+  const finish = (await done).at(-1);
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.code, 'UNSUPPORTED_OPTION');
+  assert.match(finish.reason.failure.message, /Timeline report produced 101 output tokens, over the requested cap of 100; the report was discarded, not truncated/u);
+});
+
+test('a Timeline report without reported output tokens cannot verify the cap and fails closed', async () => {
+  const { server, done } = await startReport();
+  server.text('report');
+  server.interaction('turnEnded', create(proto.TurnEndedUpdateSchema, { inputTokens: 10n }));
+  server.endOk();
+  const finish = (await done).at(-1);
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.code, 'UNSUPPORTED_OPTION');
+  assert.match(finish.reason.failure.message, /Timeline report output cap could not be verified; the report was discarded/u);
+});
+
+test('invalid Timeline report caps fail before any network request', async () => {
+  const { adapter, cursor } = setup();
+  for (const maxTokens of [0, 1.5]) {
+    const chunks = await collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('r')], purpose: 'timeline-report', maxTokens }));
+    assert.equal(chunks.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION');
+  }
+  assert.equal(cursor.runs.length, 0);
+});
+
 test('session titles still require a bounded auxiliary provider', async () => {
   const { adapter, cursor } = setup();
   const chunks = await collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('t')], purpose: 'session-title', maxTokens: 32 }));
@@ -564,13 +629,82 @@ test('a configured bounded auxiliary stream owns capped compaction without touch
   assert.equal(cursor.runs.length, 0);
 });
 
-test('compactionRequest appends guidance without mutating the logged request', async () => {
-  const { compactionRequest } = await import('../src/request.js');
+test('cappedRequest appends guidance without mutating the logged request', async () => {
+  const { cappedRequest } = await import('../src/request.js');
   const messages = [user('instruction')];
   const input = { messages, tools, maxTokens: 128 };
-  const shaped = compactionRequest(input);
+  const shaped = cappedRequest(input);
   assert.equal(shaped.tools, undefined);
   assert.equal(input.tools, tools, 'original tools untouched');
   assert.equal(messages[0].content[0].text, 'instruction', 'original message untouched');
   assert.match(shaped.messages[0].content[0].text, /under 128 tokens/u);
+});
+
+test('internally multi-step Cursor turns omit cumulative usage even without a DSH handoff', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.interaction('stepCompleted', create(proto.StepCompletedUpdateSchema, { stepId: 1n }));
+  server.interaction('stepCompleted', create(proto.StepCompletedUpdateSchema, { stepId: 2n }));
+  server.text('Done'); server.turnEnded(891445n, 37493n); server.endOk();
+  const chunks = await done;
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.equal(chunks.some(chunk => chunk.type === 'usage'), false);
+});
+
+test('invalid Cursor cache totals never fabricate uncached input', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.text('Done');
+  server.interaction('turnEnded', create(proto.TurnEndedUpdateSchema, { inputTokens: 10n, outputTokens: 3n, cacheReadTokens: 20n }));
+  server.endOk();
+  assert.equal((await done).some(chunk => chunk.type === 'usage'), false);
+});
+
+test('Cursor auxiliary calls stop on disposal and reject unknown providers before dispatch', async () => {
+  let dispatched = 0;
+  const boundedAuxiliaryStream = async function* (request) {
+    dispatched++;
+    await new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true }));
+    request.signal.throwIfAborted();
+  };
+  const { adapter, cursor } = setup({ boundedAuxiliaryStream });
+  const request = { provider: 'cursor', model: 'gpt-x', messages: [user('report')], purpose: 'timeline-report', maxTokens: 100 };
+  const done = collect(adapter.stream(request));
+  await tick(); adapter.dispose();
+  assert.equal((await done).at(-1).reason.kind, 'aborted');
+  assert.equal((await collect(adapter.stream(request))).at(-1).reason.failure.code, 'REGISTRATION_DISPOSED');
+  const fresh = setup({ boundedAuxiliaryStream });
+  assert.equal((await collect(fresh.adapter.stream({ ...request, provider: 'other' }))).at(-1).reason.failure.code, 'MODEL_UNSUPPORTED');
+  assert.equal(dispatched, 1); assert.equal(cursor.runs.length, 0);
+});
+
+test('a Cursor rate limit after output never enters the automatic retry policy', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.text('Partial'); server.endError({ code: 'resource_exhausted' });
+  assert.equal((await done).at(-1).reason.failure.code, 'RATE_LIMIT_AFTER_PROGRESS');
+  assert.equal(cursor.runs.length, 1);
+});
+
+test('Cursor bounds accumulated UTF-8 output across individually valid frames', async () => {
+  const { adapter, cursor } = setup();
+  adapter.options = { ...options, maxFrameBytes: 4 };
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.text('🚀'); server.text('x');
+  const chunks = await done;
+  assert.equal(chunks.at(-1).reason.failure.code, 'INVALID_RESPONSE');
+  assert.match(chunks.at(-1).reason.failure.message, /output buffer/);
+  assert.equal(cursor.runs[0].closed, true);
 });

@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { failure } from './options.js';
+import { PROVIDER, failure } from './options.js';
 import { discoverModels, effortName, resolveRoute } from './models.js';
-import { buildRunRequest, compactionRequest, mcpResultFromToolMessage, validateContent } from './request.js';
+import { buildRunRequest, cappedRequest, mcpResultFromToolMessage, validateContent } from './request.js';
 import { CursorRun } from './session.js';
+import { fetchUsage } from './usage.js';
 
 export function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
@@ -33,20 +34,25 @@ export function createAdapterClass(Base) {
       this.options = options; this.tokens = tokens;
       this.discover = dependencies.discover ?? ((access, signal) => discoverModels(options, access, { signal }));
       this.createRun = dependencies.createRun ?? ((settings) => new CursorRun(options, settings));
+      this.readReport = dependencies.readReport ?? ((access, signal) => fetchUsage(options, access, { signal }));
       this.now = dependencies.now ?? Date.now;
       // Explicit opt-in: bounded title/compaction calls go through DSH's own LLM service.
       this.boundedAuxiliaryStream = dependencies.boundedAuxiliaryStream;
       // Only Cursor rate limits (rejected before any work) are retried; other failures may already have used quota.
       this.retryPolicy = dependencies.retryPolicy;
       this.catalog = []; this.catalogAt = 0; this.catalogSubject = undefined; this.epoch = 0;
+      this.usage = undefined; this.usageAt = 0; this.usageSubject = undefined;
       this.parked = new Map(); this.active = new Set(); this.busy = new Set(); this.disposed = false;
+      this.auxiliaryLifetime = new AbortController();
     }
     providerInfo(provider) { return { id: provider, name: 'Cursor' }; }
     providerRetryPolicy() { return this.retryPolicy; }
 
     invalidate() {
       this.epoch++; this.catalog = []; this.catalogAt = 0; this.catalogSubject = undefined;
+      this.usage = undefined; this.usageAt = 0; this.usageSubject = undefined;
       const error = failure('Cursor authorization changed.', 'ABORTED');
+      this.auxiliaryLifetime.abort(error); this.auxiliaryLifetime = new AbortController();
       for (const run of this.active) run.close(error);
       for (const run of this.parked.values()) run.close(error);
       this.parked.clear();
@@ -81,6 +87,19 @@ export function createAdapterClass(Base) {
     async listModels(provider) {
       try { return (await this.refreshCatalog()).map(model => this.#info(provider, model)); }
       catch (error) { if (['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL'].includes(error.code)) return []; throw error; }
+    }
+
+    /** Cursor's spend report for the current cycle, read once per cache period. */
+    async readUsage({ force = false, signal } = {}) {
+      if (this.disposed) throw failure('Cursor adapter has been disposed.', 'REGISTRATION_DISPOSED');
+      const epoch = this.epoch;
+      const { access, payload } = await this.tokens.accessToken(signal);
+      if (force || !this.usage || this.usageSubject !== payload.subject || this.now() - this.usageAt >= this.options.modelCacheMs) {
+        const report = await this.readReport(access, signal);
+        if (epoch !== this.epoch) throw failure('Cursor authorization changed while reading usage.', 'MISSING_CREDENTIAL');
+        this.usage = report; this.usageAt = this.now(); this.usageSubject = payload.subject;
+      }
+      return this.usage;
     }
 
     #info(provider, model) {
@@ -122,18 +141,24 @@ export function createAdapterClass(Base) {
 
     async *stream(options) {
       const signal = options.signal;
-      const auxiliary = ['session-title', 'compaction'].includes(options.purpose);
-      const compaction = options.purpose === 'compaction';
+      if (this.disposed) { yield finishFor(failure('Cursor adapter has been disposed.', 'REGISTRATION_DISPOSED'), signal); return; }
+      if (options.provider !== PROVIDER) { yield finishFor(failure('Unknown Cursor provider route.', 'MODEL_UNSUPPORTED'), signal); return; }
+      const auxiliary = ['session-title', 'compaction', 'timeline-report'].includes(options.purpose);
+      // Capped native calls (DSH compaction, Timeline reports) take maxTokens as guidance plus a post-run usage check.
+      const capped = ['compaction', 'timeline-report'].includes(options.purpose);
       if (auxiliary && options.maxTokens !== undefined && this.boundedAuxiliaryStream) {
-        yield* this.boundedAuxiliaryStream(options); return;
+        const auxiliarySignal = AbortSignal.any([this.auxiliaryLifetime.signal, ...(signal ? [signal] : [])]);
+        try { auxiliarySignal.throwIfAborted(); yield* this.boundedAuxiliaryStream({ ...options, signal: auxiliarySignal }); }
+        catch (error) { yield finishFor(error, auxiliarySignal); }
+        return;
       }
-      if (compaction && options.maxTokens !== undefined && (!Number.isSafeInteger(options.maxTokens) || options.maxTokens <= 0)) {
-        yield finishFor(failure('DSH compaction requested an invalid output-token cap.', 'UNSUPPORTED_OPTION'), signal);
+      if (capped && options.maxTokens !== undefined && (!Number.isSafeInteger(options.maxTokens) || options.maxTokens <= 0)) {
+        yield finishFor(failure(`DSH ${options.purpose} requested an invalid output-token cap.`, 'UNSUPPORTED_OPTION'), signal);
         return;
       }
       for (const control of ['temperature', 'maxTokens', 'stop']) if (options[control] !== undefined) {
-        // Native compaction accepts maxTokens as guidance plus a post-run usage check; it is never a wire control.
-        if (control === 'maxTokens' && compaction) continue;
+        // A capped native call accepts maxTokens as guidance plus a post-run usage check; it is never a wire control.
+        if (control === 'maxTokens' && capped) continue;
         yield finishFor(failure(control === 'maxTokens' && auxiliary
           ? 'Cursor has no verified native output-token cap for titles. Configure auxiliaryProvider/auxiliaryModel, or choose a DSH title provider that supports maxTokens.'
           : `The Cursor bridge does not support the DSH ${control} control.`, 'UNSUPPORTED_OPTION'), signal);
@@ -143,7 +168,7 @@ export function createAdapterClass(Base) {
       if (key && this.busy.has(key)) { yield finishFor(failure('Another Cursor request is already running for this session.', 'INVALID_REQUEST')); return; }
       if (key) this.busy.add(key);
       const epoch = this.epoch;
-      let run; let parkedAgain = false; let index = 0; let open; let sawOutput = false;
+      let run; let resumed = false; let parkedAgain = false; let index = 0; let open; let sawOutput = false; let outputBytes = 0;
       const close = () => { if (!open) return undefined; const block = open; open = undefined; return { type: 'block-end', index: block.index, block: block.kind === 'text' ? { type: 'text', text: block.text } : { type: 'reasoning', text: block.text } }; };
       const abort = () => run?.close(failure('Cursor request cancelled.', 'ABORTED'));
       try {
@@ -155,7 +180,7 @@ export function createAdapterClass(Base) {
           if (signal?.aborted) { parked.close(failure('Cursor request cancelled.', 'ABORTED')); throw failure('Cursor request cancelled.', 'ABORTED'); }
           const results = this.#resumable(parked, options);
           if (results && !parked.closed) {
-            run = parked;
+            run = parked; resumed = true;
             run.resume(results, mcpResultFromToolMessage);
           } else parked.close(failure('Parked Cursor run superseded by a rebuilt request.', 'ABORTED'));
         }
@@ -165,7 +190,7 @@ export function createAdapterClass(Base) {
           const { access } = await this.tokens.accessToken(signal);
           signal?.throwIfAborted();
           if (epoch !== this.epoch || this.disposed) throw failure('Cursor authorization changed before dispatch.', 'REGISTRATION_DISPOSED');
-          const dispatch = compaction ? compactionRequest(options) : options;
+          const dispatch = capped ? cappedRequest(options) : options;
           const built = buildRunRequest(dispatch, route, { conversationId: randomUUID() });
           run = this.createRun({ access, built, model: options.model, effort: options.reasoningEffort });
           run.onReauth = () => this.tokens.onReauth?.(access);
@@ -180,18 +205,22 @@ export function createAdapterClass(Base) {
             const end = close(); if (end) yield end;
             if (error?.clean) {
               if (!sawOutput) throw failure('Cursor completed without visible output.', 'EMPTY_RESPONSE');
-              if (compaction && options.maxTokens !== undefined) {
+              if (capped && options.maxTokens !== undefined) {
                 // Cursor's outputTokens includes reasoning tokens (verified against captured turnEnded frames),
-                // so it is comparable to DSH's output cap. Fail closed: never land an unverified/truncated summary.
+                // so it is comparable to DSH's output cap. Fail closed: never land an unverified/truncated summary or report.
+                const call = options.purpose === 'compaction' ? 'compaction' : 'Timeline report';
+                const output = options.purpose === 'compaction' ? 'summary' : 'report';
                 const used = usage?.outputTokens;
                 if (!Number.isSafeInteger(used) || used < 0) {
-                  throw failure('Cursor did not report output tokens, so the compaction output cap could not be verified; the summary was discarded.', 'UNSUPPORTED_OPTION');
+                  throw failure(`Cursor did not report output tokens, so the ${call} output cap could not be verified; the ${output} was discarded.`, 'UNSUPPORTED_OPTION');
                 }
                 if (used > options.maxTokens) {
-                  throw failure(`Cursor compaction produced ${used} output tokens, over the requested cap of ${options.maxTokens}; the summary was discarded, not truncated.`, 'UNSUPPORTED_OPTION');
+                  throw failure(`Cursor ${call} produced ${used} output tokens, over the requested cap of ${options.maxTokens}; the ${output} was discarded, not truncated.`, 'UNSUPPORTED_OPTION');
                 }
               }
-              if (usage) yield { type: 'usage', usage };
+              // turnEnded is a turn total. A resumed or internally multi-step turn cannot
+              // supply DSH's latest-request context sample; keep its cap check above only.
+              if (usage && !resumed && (run.completedSteps?.size ?? 0) <= 1) yield { type: 'usage', usage };
               yield { type: 'finish', reason: { kind: 'stop' } };
               return;
             }
@@ -199,6 +228,8 @@ export function createAdapterClass(Base) {
           }
           if (epoch !== this.epoch) throw failure('Cursor authorization changed.', 'ABORTED');
           if (event.type === 'text' || event.type === 'reasoning') {
+            outputBytes += Buffer.byteLength(event.text);
+            if (outputBytes > this.options.maxFrameBytes) throw failure('Cursor response exceeded the configured output buffer limit.', 'INVALID_RESPONSE');
             sawOutput = true;
             if (open?.kind !== event.type) { const end = close(); if (end) yield end; open = { kind: event.type, index: index++, text: '' }; yield { type: 'block-start', index: open.index, blockType: event.type }; }
             open.text += event.text;
@@ -232,6 +263,11 @@ export function createAdapterClass(Base) {
           }
         }
       } catch (error) {
+        // A late limit can follow paid work or a tool handoff. Keep it out of the
+        // provider retry policy, which is safe only before a fresh run makes progress.
+        if (error?.code === 'RATE_LIMIT' && (sawOutput || resumed || (run?.completedSteps?.size ?? 0) > 0)) {
+          error = failure('Cursor rate-limited a run that had already made progress; it was not automatically retried.', 'RATE_LIMIT_AFTER_PROGRESS');
+        }
         if (!parkedAgain) run?.close(error);
         if (error?.reauth) run?.onReauth?.();
         yield finishFor(error, signal);

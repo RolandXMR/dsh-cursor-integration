@@ -136,7 +136,10 @@ export class CursorRun {
     if (!this.parked) this.#touch();
     if (heartbeat) return;
     // Blob traffic is answered at once; everything else waits while DSH executes handed-off calls.
-    if (this.backlog && kind !== 'kvServerMessage') { this.backlog.push(message); return; }
+    if (this.backlog && kind !== 'kvServerMessage') {
+      if (this.backlog.length >= QUEUE_HIGH_WATER) { this.close(failure('Cursor parked event backlog exceeded its limit.', 'INVALID_RESPONSE')); return; }
+      this.backlog.push(message); return;
+    }
     this.#dispatch(message);
   }
 
@@ -169,7 +172,11 @@ export class CursorRun {
       case 'toolCallStarted':
         if (value.toolCall?.tool?.case !== 'mcpToolCall') { this.served++; this.#maybeHandOff(); }
         break;
-      case 'stepCompleted': this.stepCompletedLatest = true; break;
+      case 'stepCompleted':
+        this.stepCompletedLatest = true;
+        this.completedSteps ??= new Set();
+        this.completedSteps.add(value.stepId);
+        break;
       case 'turnEnded': {
         this.turnEnded = true;
         const n = field => {
@@ -179,10 +186,10 @@ export class CursorRun {
         };
         const input = n('inputTokens'); const output = n('outputTokens');
         const cacheRead = n('cacheReadTokens'); const cacheWrite = n('cacheWriteTokens'); const reasoning = n('reasoningTokens');
-        if (output !== undefined) {
+        if (input !== undefined && output !== undefined && (cacheRead ?? 0) + (cacheWrite ?? 0) <= input) {
           // Cursor's input counter includes cache hits and writes; DSH's `inputTokens` excludes them (OMP `applyTurnEndedUsage`).
           this.queue.push({ type: 'usage', usage: {
-            inputTokens: Math.max((input ?? 0) - (cacheRead ?? 0) - (cacheWrite ?? 0), 0), outputTokens: output,
+            inputTokens: input - (cacheRead ?? 0) - (cacheWrite ?? 0), outputTokens: output,
             ...(cacheRead ? { cacheReadTokens: cacheRead } : {}), ...(cacheWrite ? { cacheWriteTokens: cacheWrite } : {}),
             ...(reasoning ? { reasoningTokens: reasoning } : {}),
           } });

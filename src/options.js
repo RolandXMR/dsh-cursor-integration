@@ -11,6 +11,7 @@ export const PATHS = Object.freeze({
   poll: '/auth/poll',
   refresh: '/oauth/token',
   me: '/aiserver.v1.DashboardService/GetMe',
+  dashboard: '/aiserver.v1.DashboardService',
   run: '/agent.v1.AgentService/Run',
   usableModels: '/agent.v1.AgentService/GetUsableModels',
   defaultModel: '/agent.v1.AgentService/GetDefaultModelForCli',
