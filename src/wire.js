@@ -5,7 +5,7 @@ import * as proto from './vendor/cursor-proto.js';
 import { PATHS, cursorHeaders, failure } from './options.js';
 
 /** Connect envelope flags. */
-export const END_STREAM_FLAG = 0x02;
+const END_STREAM_FLAG = 0x02;
 const COMPRESSED_FLAG = 0x01;
 const HEADER_BYTES = 5;
 
@@ -87,7 +87,7 @@ export function classifyEndStream(payload) {
   return failure(message, code, { connectCode: error.code, cursorError: named, ...(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL'].includes(code) ? { reauth: true } : {}) });
 }
 
-export function classifyHttpStatus(status) {
+function classifyHttpStatus(status) {
   if (status === 401) return failure('Cursor rejected the sign-in. Sign in again in Settings → Cursor.', 'INVALID_CREDENTIAL', { status, reauth: true });
   if (status === 403) return failure('Cursor denied access to this request (HTTP 403). Check your subscription.', 'AUTH', { status });
   if (status === 429) return failure('Cursor rate-limited this request (HTTP 429).', 'RATE_LIMIT', { status });
@@ -96,7 +96,7 @@ export function classifyHttpStatus(status) {
   return failure(`Cursor request failed (HTTP ${status}).`, `HTTP_${status}`, { status });
 }
 
-export function encodeClientMessage(message) {
+function encodeClientMessage(message) {
   return frame(toBinary(proto.AgentClientMessageSchema, create(proto.AgentClientMessageSchema, { message })));
 }
 

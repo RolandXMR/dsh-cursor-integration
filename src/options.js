@@ -2,7 +2,7 @@ export const PROVIDER = 'cursor';
 export const OWNER = 'cursor-integration';
 
 /** Released Cursor agent CLI build whose protocol surface the vendored OMP codecs mirror. */
-export const CURSOR_CLIENT_VERSION = 'cli-2026.09.02-c22c1a3';
+const CURSOR_CLIENT_VERSION = 'cli-2026.09.02-c22c1a3';
 /** OAuth client the Cursor IDE renews its login session with (verified in Cursor Desktop 3.32 and OMP). */
 export const CURSOR_CLIENT_ID = 'KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB';
 export const CURSOR_LOGIN_URL = 'https://cursor.com/loginDeepControl';

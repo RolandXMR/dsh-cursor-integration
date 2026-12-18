@@ -2,6 +2,7 @@ import z from '@deepseek-ai/schemastery';
 import * as llm from '@deepseek-ai/dsh-llm';
 import { credentialKey } from '@deepseek-ai/dsh-credentials';
 import { createAdapterClass } from './adapter.js';
+import { metricsProjection } from './response-metrics.js';
 import { TokenSource, browserLogin } from './auth.js';
 import { createBoundedAuxiliaryStream } from './auxiliary.js';
 import { retryPolicy } from './retry.js';
@@ -28,11 +29,12 @@ export const Config = z.object({
 });
 
 export function apply(ctx, config) {
+  ctx.inject(['sessionProjections'], async scoped => { await scoped.sessionProjections.register(metricsProjection); });
   const options = Object.freeze({ ...resolveOptions(config), attribution: llm.attributionHeaders() });
   const key = credentialKey(name, PROVIDER);
   const tokens = new TokenSource(ctx.credentials, key, options);
   const Adapter = createAdapterClass(llm.LlmAdapter);
-  const adapter = new Adapter(options, tokens, { boundedAuxiliaryStream: createBoundedAuxiliaryStream(options, ctx.llm), retryPolicy: retryPolicy(llm.resolveRetryPolicy) });
+  const adapter = new Adapter(options, tokens, { boundedAuxiliaryStream: createBoundedAuxiliaryStream(options, ctx.llm), retryPolicy: retryPolicy(llm.resolveRetryPolicy), resolveAttachments: () => ctx.get('attachments') });
   const modelsChanged = () => ctx.emit('llm/models-updated', PROVIDER);
   ctx.effect(() => () => adapter.dispose());
   ctx.llm.registerAdapter([PROVIDER], adapter);

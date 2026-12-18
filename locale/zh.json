@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Cursor",
-    "description": "在 DSH 中使用你的 Cursor 订阅。在浏览器中登录 Cursor 后，账号可用的模型会出现在常规模型选择器中，Cursor 的推理档位映射为 DSH 推理强度。Cursor 自带的文件、Shell 和网页工具均被禁用：所有工具调用都由 DSH 执行，遵循 DSH 审批并记录在会话中。令牌保存为 DSH 凭据，不写入配置。仅支持文本，图片附件不会发送。基于 Cursor 私有智能体协议，可能随时变化。"
+    "description": "在 DSH 中使用你的 Cursor 订阅。在浏览器中登录 Cursor 后，账号可用的模型会出现在常规模型选择器中，Cursor 的推理档位映射为 DSH 推理强度。Cursor 自带的文件、Shell 和网页工具均被禁用：所有工具调用都由 DSH 执行，遵循 DSH 审批并记录在会话中。令牌保存为 DSH 凭据，不写入配置。支持图片输入的模型会收到图片附件；仅文本模型收到占位说明。基于 Cursor 私有智能体协议，可能随时变化。"
   },
   "config": {
     "apiBaseURL": "Cursor API 地址",

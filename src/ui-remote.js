@@ -24,6 +24,10 @@ function parseUiModel(value) {
     if (!model.efforts.includes(value.defaultEffort)) throw new TypeError('Invalid Cursor default effort.');
     model.defaultEffort = value.defaultEffort;
   }
+  if (value.supportsImages !== undefined) {
+    if (typeof value.supportsImages !== 'boolean') throw new TypeError('Invalid Cursor image input capability.');
+    model.supportsImages = value.supportsImages;
+  }
   if (value.spentCents !== undefined) {
     if (!Number.isSafeInteger(value.spentCents) || value.spentCents < 0 || value.spentCents > MAX_CENTS) throw new TypeError('Invalid Cursor model spend.');
     model.spentCents = value.spentCents;
@@ -83,7 +87,7 @@ const UI_REMOTE = {
 export { UI_REMOTE, parseUiStatus };
 
 /** Native Remote endpoints are browser-owned account controls, never agent tools. */
-export class CursorUiRemoteService extends TypertRemoteService {
+class CursorUiRemoteService extends TypertRemoteService {
   constructor(ctx, controller) {
     super(ctx, REMOTE_NAMESPACE);
     this.controller = controller;

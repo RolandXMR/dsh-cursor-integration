@@ -2,7 +2,7 @@
  * DSH's default retry policy retries TRANSPORT/TIMEOUT/SERVER/EMPTY_RESPONSE, which could resend a Cursor run
  * that already used quota. Only rate limits (rejected before any work) are retried.
  */
-export const RETRY_POLICY_CONFIG = Object.freeze({ mode: 'normal', maxRetries: 2, retryableCodes: Object.freeze(['RATE_LIMIT']) });
+const RETRY_POLICY_CONFIG = Object.freeze({ mode: 'normal', maxRetries: 2, retryableCodes: Object.freeze(['RATE_LIMIT']) });
 
 /**
  * Resolve the provider retry policy with DSH's own validator when the runtime exports it.

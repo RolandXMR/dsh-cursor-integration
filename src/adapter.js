@@ -4,8 +4,10 @@ import { discoverModels, effortName, resolveRoute } from './models.js';
 import { buildRunRequest, cappedRequest, mcpResultFromToolMessage, validateContent } from './request.js';
 import { CursorRun } from './session.js';
 import { fetchUsage } from './usage.js';
+import { metricsReplayState } from './response-metrics.js';
+import { imageRequestTarget as computeImageRequestTarget, resolveMessageImages } from './images.js';
 
-export function canonical(value) {
+function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().filter(key => value[key] !== undefined).map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
   return JSON.stringify(value);
@@ -23,7 +25,7 @@ function finishFor(error, signal) {
   const aborted = signal?.aborted || error?.code === 'ABORTED';
   const code = aborted ? 'ABORTED' : error?.code ?? 'TRANSPORT';
   const message = (aborted ? SAFE_MESSAGES.ABORTED : error?.message) || SAFE_MESSAGES[code] || 'Cursor request failed.';
-  return { type: 'finish', reason: { kind: aborted ? 'aborted' : 'error', failure: { code, message, ...(error?.status ? { status: error.status } : {}) } } };
+  return { type: 'finish', reason: { kind: aborted ? 'aborted' : 'error', failure: { code, message, ...(error?.status ? { status: error.status } : {}), ...(Number.isSafeInteger(error?.offloadImages) && error.offloadImages > 0 ? { offloadImages: error.offloadImages } : {}) } } };
 }
 
 /** Injectable base class and dependencies keep the adapter testable without loading DSH. */
@@ -40,6 +42,7 @@ export function createAdapterClass(Base) {
       this.boundedAuxiliaryStream = dependencies.boundedAuxiliaryStream;
       // Only Cursor rate limits (rejected before any work) are retried; other failures may already have used quota.
       this.retryPolicy = dependencies.retryPolicy;
+      this.resolveAttachments = dependencies.resolveAttachments;
       this.catalog = []; this.catalogAt = 0; this.catalogSubject = undefined; this.epoch = 0;
       this.usage = undefined; this.usageAt = 0; this.usageSubject = undefined;
       this.parked = new Map(); this.active = new Set(); this.busy = new Set(); this.disposed = false;
@@ -47,6 +50,7 @@ export function createAdapterClass(Base) {
     }
     providerInfo(provider) { return { id: provider, name: 'Cursor' }; }
     providerRetryPolicy() { return this.retryPolicy; }
+    imageRequestTarget(provider, model, image) { return computeImageRequestTarget(image); }
 
     invalidate() {
       this.epoch++; this.catalog = []; this.catalogAt = 0; this.catalogSubject = undefined;
@@ -103,14 +107,15 @@ export function createAdapterClass(Base) {
     }
 
     #info(provider, model) {
-      return { provider, id: model.id, name: model.name, ...(model.description ? { description: model.description } : {}), inputModalities: ['text'],
+      return { provider, id: model.id, name: model.name, ...(model.description ? { description: model.description } : {}),
+        inputModalities: model.supportsImages === true ? ['text', 'image'] : ['text'],
         ...(model.isDefault ? { badge: { text: { en: 'Default', zh: '默认' }, tone: 'info' } } : {}) };
     }
 
     async resolveModel(provider, id, signal) {
       let model = this.catalog.find(candidate => candidate.id === id);
       if (!model) { try { model = (await this.refreshCatalog({ signal })).find(candidate => candidate.id === id); } catch { signal?.throwIfAborted(); } }
-      if (!model) return { provider, id, name: id };
+      if (!model) return { provider, id, name: id, inputModalities: ['text'] };
       return {
         ...this.#info(provider, model),
         context: { contextWindow: model.contextWindow ?? this.options.fallbackContextWindow },
@@ -180,8 +185,10 @@ export function createAdapterClass(Base) {
           if (signal?.aborted) { parked.close(failure('Cursor request cancelled.', 'ABORTED')); throw failure('Cursor request cancelled.', 'ABORTED'); }
           const results = this.#resumable(parked, options);
           if (results && !parked.closed) {
-            run = parked; resumed = true;
-            run.resume(results, mcpResultFromToolMessage);
+            run = parked;
+            const images = await resolveMessageImages([...results.values()], this.resolveAttachments?.(), signal);
+            resumed = true;
+            run.resume(results, message => mcpResultFromToolMessage(message, images));
           } else parked.close(failure('Parked Cursor run superseded by a rebuilt request.', 'ABORTED'));
         }
         if (!run) {
@@ -191,7 +198,8 @@ export function createAdapterClass(Base) {
           signal?.throwIfAborted();
           if (epoch !== this.epoch || this.disposed) throw failure('Cursor authorization changed before dispatch.', 'REGISTRATION_DISPOSED');
           const dispatch = capped ? cappedRequest(options) : options;
-          const built = buildRunRequest(dispatch, route, { conversationId: randomUUID() });
+          const images = await resolveMessageImages(dispatch.messages, this.resolveAttachments?.(), signal);
+          const built = buildRunRequest(dispatch, route, { conversationId: randomUUID(), images });
           run = this.createRun({ access, built, model: options.model, effort: options.reasoningEffort });
           run.onReauth = () => this.tokens.onReauth?.(access);
         }
@@ -218,10 +226,10 @@ export function createAdapterClass(Base) {
                   throw failure(`Cursor ${call} produced ${used} output tokens, over the requested cap of ${options.maxTokens}; the ${output} was discarded, not truncated.`, 'UNSUPPORTED_OPTION');
                 }
               }
-              // turnEnded is a turn total. A resumed or internally multi-step turn cannot
-              // supply DSH's latest-request context sample; keep its cap check above only.
-              if (usage && !resumed && (run.completedSteps?.size ?? 0) <= 1) yield { type: 'usage', usage };
-              yield { type: 'finish', reason: { kind: 'stop' } };
+              const singleRequest = !resumed && (run.completedSteps?.size ?? 0) <= 1;
+              if (usage && singleRequest) yield { type: 'usage', usage };
+              const replayState = !options.purpose && !singleRequest ? metricsReplayState(usage) : undefined;
+              yield { type: 'finish', reason: { kind: 'stop' }, ...(replayState ? { replayState } : {}) };
               return;
             }
             throw error;

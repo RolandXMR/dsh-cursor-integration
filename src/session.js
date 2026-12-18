@@ -5,7 +5,7 @@ import { AgentRun } from './wire.js';
 import { ALLOWED_TOOLS, TOOL_NAMESPACE } from './request.js';
 
 /** How long Cursor may stay quiet on held calls before they are handed to DSH anyway (OMP relay semantics). */
-export const HANDOFF_QUIET_MS = 1000;
+const HANDOFF_QUIET_MS = 1000;
 
 /** Buffered events above which the transport is paused until the consumer catches up. */
 export const QUEUE_HIGH_WATER = 1024;
@@ -59,7 +59,7 @@ function acceptsStructured(property) {
  * only where the tool's schema allows an object or array, so string content that merely looks like JSON
  * (a `.json` file body, for example) stays a string.
  */
-export function decodeArgs(raw = {}, schema = undefined) {
+function decodeArgs(raw = {}, schema = undefined) {
   const out = {};
   const properties = schema && typeof schema === 'object' && schema.properties && typeof schema.properties === 'object' ? schema.properties : {};
   for (const [key, bytes] of Object.entries(raw)) {
@@ -186,12 +186,16 @@ export class CursorRun {
         };
         const input = n('inputTokens'); const output = n('outputTokens');
         const cacheRead = n('cacheReadTokens'); const cacheWrite = n('cacheWriteTokens'); const reasoning = n('reasoningTokens');
-        if (input !== undefined && output !== undefined && (cacheRead ?? 0) + (cacheWrite ?? 0) <= input) {
+        if (input !== undefined && output !== undefined && Number.isSafeInteger(input + output)
+            && (value.cacheReadTokens == null || cacheRead !== undefined)
+            && (value.cacheWriteTokens == null || cacheWrite !== undefined)
+            && (cacheRead ?? 0) + (cacheWrite ?? 0) <= input) {
           // Cursor's input counter includes cache hits and writes; DSH's `inputTokens` excludes them (OMP `applyTurnEndedUsage`).
           this.queue.push({ type: 'usage', usage: {
             inputTokens: input - (cacheRead ?? 0) - (cacheWrite ?? 0), outputTokens: output,
-            ...(cacheRead ? { cacheReadTokens: cacheRead } : {}), ...(cacheWrite ? { cacheWriteTokens: cacheWrite } : {}),
-            ...(reasoning ? { reasoningTokens: reasoning } : {}),
+            ...(cacheRead === undefined ? {} : { cacheReadTokens: cacheRead }),
+            ...(cacheWrite === undefined ? {} : { cacheWriteTokens: cacheWrite }),
+            ...(reasoning !== undefined && reasoning <= output ? { reasoningTokens: reasoning } : {}),
           } });
         }
         break;

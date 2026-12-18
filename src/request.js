@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { create, encodeJsonValue, toBinary } from './vendor/protobuf.js';
 import * as proto from './vendor/cursor-proto.js';
 import { failure } from './options.js';
+import { imageBase64, imageHandleText, offloadedImageText, validateImageBlock } from './images.js';
 
 /** MCP provider namespace for DSH tools inside Cursor's dynamic-tool channel. */
 export const TOOL_NAMESPACE = 'dsh';
@@ -21,22 +22,68 @@ export function normalizeCallId(id) {
   return `${safe.slice(0, 47) || 'call'}_${hash}`;
 }
 
-export function storeBlob(blobs, data) {
+function storeBlob(blobs, data) {
   const id = createHash('sha256').update(data).digest();
   blobs.set(id.toString('hex'), data);
   return new Uint8Array(id);
 }
 const storeJson = (blobs, value) => storeBlob(blobs, Buffer.from(typeof value === 'string' ? value : JSON.stringify(value)));
 
-/** Plain text of a DSH content list. Non-text attachments become explicit placeholders: this route is text-only. */
-export function blocksText(content) {
+/** Plain text of a DSH content list. Image blocks become stable handles when no bytes are attached. */
+function blocksText(content) {
   const parts = [];
   for (const block of content ?? []) {
     if (block.type === 'text') { if (block.text) parts.push(block.text); }
-    else if (block.type === 'image') parts.push('[Image attachment not sent: this Cursor route is text-only]');
-    else if (block.type === 'file') parts.push(`[File attachment not sent: ${block.attachment?.name ?? block.name ?? 'file'}]`);
+    else if (block.type === 'image') {
+      validateImageBlock(block);
+      parts.push(block.offloaded === true ? offloadedImageText(block.attachment) : imageHandleText(block.attachment));
+    } else if (block.type === 'file') parts.push(`[File attachment not sent: ${block.attachment?.name ?? block.name ?? 'file'}]`);
   }
   return parts.join('\n');
+}
+
+function hasImages(content) {
+  return (content ?? []).some(block => block?.type === 'image');
+}
+
+function userMessageText(content, images) {
+  const parts = [];
+  for (const block of content ?? []) {
+    if (block.type === 'text') { if (block.text) parts.push(block.text); }
+    else if (block.type === 'image') {
+      validateImageBlock(block);
+      if (block.offloaded === true) parts.push(offloadedImageText(block.attachment));
+      else if (!images?.get(block.attachment.attachmentId)) parts.push(imageHandleText(block.attachment));
+    } else if (block.type === 'file') parts.push(`[File attachment not sent: ${block.attachment?.name ?? block.name ?? 'file'}]`);
+  }
+  return parts.join('\n');
+}
+
+function assertImagesResolved(messages, images) {
+  for (const message of messages) for (const block of message.content ?? []) {
+    if (block?.type !== 'image') continue;
+    validateImageBlock(block);
+    if (block.offloaded !== true && !images?.get(block.attachment.attachmentId)) {
+      throw failure('Cursor image attachment data is missing; image input requires the DSH attachment service.', 'UNSUPPORTED_CONTENT');
+    }
+  }
+}
+
+function rootPromptContent(content, images) {
+  const parts = [];
+  for (const block of content ?? []) {
+    if (block.type === 'text') { const value = block.text.trim(); if (value) parts.push({ type: 'text', text: value }); }
+    else if (block.type === 'image') {
+      validateImageBlock(block);
+      if (block.offloaded === true) { parts.push({ type: 'text', text: offloadedImageText(block.attachment) }); continue; }
+      const version = images?.get(block.attachment.attachmentId);
+      if (!version) { parts.push({ type: 'text', text: imageHandleText(block.attachment) }); continue; }
+      parts.push({ type: 'image', image: imageBase64(version), mediaType: version.mediaType });
+    } else if (block.type === 'file') {
+      parts.push({ type: 'text', text: `[File attachment not sent: ${block.attachment?.name ?? block.name ?? 'file'}]` });
+    }
+  }
+  return parts;
 }
 
 function parseArguments(raw) {
@@ -58,7 +105,7 @@ function jsonSafe(value, seen = new Set()) {
   } finally { seen.delete(value); }
 }
 
-export function systemTexts(options) {
+function systemTexts(options) {
   const texts = [];
   if (typeof options.system === 'string' && options.system.trim()) texts.push(options.system);
   const first = options.messages[0];
@@ -66,14 +113,14 @@ export function systemTexts(options) {
   return texts;
 }
 
-export function toolDefinitions(tools = []) {
+function toolDefinitions(tools = []) {
   return tools.map(tool => create(proto.McpToolDefinitionSchema, {
     name: tool.name, toolName: tool.name, providerIdentifier: TOOL_NAMESPACE, description: tool.description ?? '',
     inputSchema: encodeJsonValue(jsonSafe(tool.parameters && typeof tool.parameters === 'object' ? tool.parameters : { type: 'object', properties: {} }) ?? {}),
   }));
 }
 
-export function toolsRule(tools = []) {
+function toolsRule(tools = []) {
   if (!tools.length) return undefined;
   const lines = tools.map(tool => {
     const schema = JSON.stringify(jsonSafe(tool.parameters ?? {}));
@@ -89,7 +136,7 @@ export function toolsRule(tools = []) {
   ].join('\n');
 }
 
-export function requestRules(options) {
+function requestRules(options) {
   const rule = toolsRule(options.tools);
   return [...systemTexts(options), ...(rule ? [rule] : [])].filter(text => text.trim()).map((content, index) => create(proto.CursorRuleSchema, {
     fullPath: `/dsh/system-prompt/${index}.mdc`, content, source: proto.CursorRuleSource.USER,
@@ -103,7 +150,7 @@ const isStepContext = message => message.role === 'developer' || message.source?
 const opensTurn = message => message.role === 'user' && !isStepContext(message) && blocksText(message.content).trim().length > 0;
 
 /** Index of the user message that becomes the run's action, or -1 for a resume over the whole history. */
-export function promptIndex(messages) {
+function promptIndex(messages) {
   let index = messages.length - 1;
   while (index >= 0 && isStepContext(messages[index])) index--;
   return index >= 0 && opensTurn(messages[index]) ? index : -1;
@@ -122,25 +169,55 @@ function mcpResultText(message) {
   return blocksText(message.content) || '(empty result)';
 }
 
+function mcpTextItem(text) {
+  return create(proto.McpToolResultContentItemSchema, { content: { case: 'text', value: create(proto.McpTextContentSchema, { text }) } });
+}
+
 function mcpSuccess(textValue) {
-  return create(proto.McpSuccessSchema, { content: [create(proto.McpToolResultContentItemSchema, { content: { case: 'text', value: create(proto.McpTextContentSchema, { text: textValue }) } })], isError: false });
+  return create(proto.McpSuccessSchema, { content: [mcpTextItem(textValue)], isError: false });
+}
+
+function mcpContentItems(message, images) {
+  const items = [];
+  for (const block of message.content ?? []) {
+    if (block?.type === 'text') { if (block.text) items.push(mcpTextItem(block.text)); }
+    else if (block?.type === 'image') {
+      validateImageBlock(block);
+      if (block.offloaded === true) { items.push(mcpTextItem(offloadedImageText(block.attachment))); continue; }
+      const version = images?.get(block.attachment.attachmentId);
+      if (!version) throw failure('Cursor image attachment data is missing for a tool result.', 'UNSUPPORTED_CONTENT');
+      items.push(mcpTextItem(imageHandleText(block.attachment)));
+      items.push(create(proto.McpToolResultContentItemSchema, { content: { case: 'image', value: create(proto.McpImageContentSchema, { data: version.data, mimeType: version.mediaType }) } }));
+    } else if (block?.type === 'file') {
+      items.push(mcpTextItem(`[File attachment not sent: ${block.attachment?.name ?? block.name ?? 'file'}]`));
+    }
+  }
+  if (!items.length) items.push(mcpTextItem('(empty result)'));
+  return items;
 }
 
 /** Typed MCP exec reply for a logged DSH tool result. */
-export function mcpResultFromToolMessage(message) {
+export function mcpResultFromToolMessage(message, images) {
   const value = mcpResultText(message);
-  return create(proto.McpResultSchema, message.isError
-    ? { result: { case: 'error', value: create(proto.McpErrorSchema, { error: value }) } }
-    : { result: { case: 'success', value: mcpSuccess(value) } });
+  if (message.isError) return create(proto.McpResultSchema, { result: { case: 'error', value: create(proto.McpErrorSchema, { error: value }) } });
+  const success = (message.content ?? []).some(block => block?.type === 'image')
+    ? create(proto.McpSuccessSchema, { content: mcpContentItems(message, images), isError: false })
+    : mcpSuccess(value);
+  return create(proto.McpResultSchema, { result: { case: 'success', value: success } });
 }
 
-function rootPromptEntries(history, blobs) {
+function rootPromptEntries(history, blobs, images) {
   const issued = new Set();
   const entries = [];
   for (const message of history) {
     if (isTurnStart(message)) {
-      const value = blocksText(message.content).trim();
-      if (value) entries.push(storeJson(blobs, { role: 'user', content: [{ type: 'text', text: value }] }));
+      if (!hasImages(message.content)) {
+        const value = blocksText(message.content).trim();
+        if (value) entries.push(storeJson(blobs, { role: 'user', content: [{ type: 'text', text: value }] }));
+      } else {
+        const content = rootPromptContent(message.content, images);
+        if (content.length) entries.push(storeJson(blobs, { role: 'user', content }));
+      }
     } else if (message.role === 'assistant') {
       const content = [];
       for (const block of message.content ?? []) {
@@ -166,13 +243,18 @@ function rootPromptEntries(history, blobs) {
   return entries;
 }
 
-function toolCallStep(block, result) {
+function toolCallStep(block, result, images) {
   const id = normalizeCallId(block.id);
   const args = {};
   for (const [key, value] of Object.entries(jsonSafe(parseArguments(block.arguments)) ?? {})) args[key] = encodeJsonValue(value);
+  const success = result && !result.isError
+    ? (result.content ?? []).some(item => item?.type === 'image')
+      ? create(proto.McpSuccessSchema, { content: mcpContentItems(result, images), isError: false })
+      : mcpSuccess(mcpResultText(result))
+    : undefined;
   const mcpResult = result && create(proto.McpToolResultSchema, result.isError
     ? { result: { case: 'error', value: create(proto.McpToolErrorSchema, { error: mcpResultText(result) }) } }
-    : { result: { case: 'success', value: mcpSuccess(mcpResultText(result)) } });
+    : { result: { case: 'success', value: success } });
   return create(proto.ConversationStepSchema, { message: { case: 'toolCall', value: create(proto.ToolCallSchema, {
     toolCallId: id,
     tool: { case: 'mcpToolCall', value: create(proto.McpToolCallSchema, {
@@ -182,15 +264,20 @@ function toolCallStep(block, result) {
   }) } });
 }
 
-function conversationTurns(history, blobs) {
+function conversationTurns(history, blobs, images) {
   const results = new Map(history.filter(message => message.role === 'tool').map(message => [message.toolCallId, message]));
   const turns = [];
   for (let i = 0; i < history.length;) {
     if (!opensTurn(history[i])) { i++; continue; }
-    const userText = blocksText(history[i].content).trim();
+    const text = userMessageText(history[i].content, images).trim();
+    if (text.length === 0 && !hasImages(history[i].content)) { i++; continue; }
     const turnIndex = turns.length;
+    const content = history[i].content;
     i++;
-    const userMessage = create(proto.UserMessageSchema, { text: userText, messageId: deterministicId(`u:${turnIndex}:${userText}`) });
+    const imageSeed = (content ?? []).filter(block => block?.type === 'image')
+      .map(block => `${block.attachment?.attachmentId ?? ''}:${block.offloaded === true ? 'off' : 'on'}`).join(',');
+    const seed = `u:${turnIndex}:${text}${imageSeed ? `:${imageSeed}` : ''}`;
+    const userMessage = createCursorUserMessage(content, text, deterministicId(seed), images);
     const steps = [];
     const push = step => steps.push(storeBlob(blobs, toBinary(proto.ConversationStepSchema, step)));
     for (; i < history.length && !opensTurn(history[i]); i++) {
@@ -198,7 +285,7 @@ function conversationTurns(history, blobs) {
       if (message.role !== 'assistant') continue;
       for (const block of message.content ?? []) {
         if (block.type === 'text' && block.text) push(create(proto.ConversationStepSchema, { message: { case: 'assistantMessage', value: create(proto.AssistantMessageSchema, { text: block.text }) } }));
-        else if (block.type === 'tool-call') push(toolCallStep(block, results.get(block.id)));
+        else if (block.type === 'tool-call') push(toolCallStep(block, results.get(block.id), images));
       }
     }
     const turn = create(proto.ConversationTurnStructureSchema, { turn: { case: 'agentConversationTurn', value: create(proto.AgentConversationTurnStructureSchema, {
@@ -209,6 +296,28 @@ function conversationTurns(history, blobs) {
   return turns;
 }
 
+function createCursorUserMessage(content, text, messageId, images) {
+  const selectedImages = [];
+  for (const block of content ?? []) {
+    if (block?.type !== 'image') continue;
+    validateImageBlock(block);
+    if (block.offloaded === true) continue;
+    const version = images?.get(block.attachment.attachmentId);
+    if (!version) continue;
+    selectedImages.push(create(proto.SelectedImageSchema, {
+      uuid: randomUUID(),
+      mimeType: version.mediaType,
+      dimension: create(proto.SelectedImage_DimensionSchema, { width: version.width, height: version.height }),
+      dataOrBlobId: { case: 'data', value: version.data },
+    }));
+  }
+  return create(proto.UserMessageSchema, {
+    text,
+    messageId,
+    ...(selectedImages.length ? { selectedContext: create(proto.SelectedContextSchema, { selectedImages }) } : {}),
+  });
+}
+
 function deterministicId(seed) {
   const hex = createHash('sha256').update(seed).digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
@@ -216,9 +325,10 @@ function deterministicId(seed) {
 
 export function validateContent(messages) {
   for (const message of messages) for (const block of message.content ?? []) {
-    if (!['text', 'reasoning', 'tool-call', 'tool-addition', 'tool-removal', 'image', 'file'].includes(block.type)) {
-      throw failure(`Cursor bridge cannot send ${block.type} content.`, 'UNSUPPORTED_CONTENT');
+    if (!['text', 'reasoning', 'tool-call', 'tool-addition', 'tool-removal', 'image', 'file'].includes(block?.type)) {
+      throw failure(`Cursor bridge cannot send ${block?.type} content.`, 'UNSUPPORTED_CONTENT');
     }
+    if (block?.type === 'image') validateImageBlock(block);
   }
 }
 
@@ -247,26 +357,29 @@ export function cappedRequest(options) {
  * Build one `AgentRunRequest` from the logged DSH request. History always comes from DSH's
  * messages (the session log is the source of truth); no Cursor-side checkpoint is reused.
  */
-export function buildRunRequest(options, route, { conversationId = randomUUID(), blobs = new Map() } = {}) {
+export function buildRunRequest(options, route, { conversationId = randomUUID(), blobs = new Map(), images } = {}) {
   validateContent(options.messages);
+  assertImagesResolved(options.messages, images);
   const system = systemTexts(options);
   const systemIds = (system.length ? system : ['You are a helpful assistant.'])
     .map(content => storeJson(blobs, { role: 'system', content }));
   const { history, prompt } = orderedHistory(options.messages);
-  const root = [...systemIds, ...rootPromptEntries(history, blobs)];
+  const root = [...systemIds, ...rootPromptEntries(history, blobs, images)];
   // With history, the server does not rebuild `<rules>` from requestContext; carry it after the system entries.
   const rules = requestRules(options);
   const toolRule = toolsRule(options.tools);
   if (root.length > systemIds.length && toolRule) {
-    // System instructions are already present in systemIds; duplicating them here\n+    // makes the actual context larger than the DSH request being measured.
+    // System instructions are already present in systemIds; duplicating them here
+    // makes the actual context larger than the DSH request being measured.
     root.splice(systemIds.length, 0, storeJson(blobs, { role: 'user', content: `<rules>\n${toolRule}\n</rules>` }));
   }
-  const conversationState = create(proto.ConversationStateStructureSchema, { rootPromptMessagesJson: root, turns: conversationTurns(history, blobs) });
-  const promptText = prompt ? blocksText(prompt.content).trim() : '';
-  const action = create(proto.ConversationActionSchema, { action: promptText
-    ? { case: 'userMessageAction', value: create(proto.UserMessageActionSchema, { userMessage: create(proto.UserMessageSchema, { text: promptText, messageId: randomUUID() }) }) }
+  const conversationState = create(proto.ConversationStateStructureSchema, { rootPromptMessagesJson: root, turns: conversationTurns(history, blobs, images) });
+  const promptText = prompt ? userMessageText(prompt.content, images).trim() : '';
+  const promptHasImages = prompt ? (prompt.content ?? []).some(block => block?.type === 'image' && block.offloaded !== true && images?.get(block.attachment.attachmentId)) : false;
+  const action = create(proto.ConversationActionSchema, { action: prompt && (promptText || promptHasImages)
+    ? { case: 'userMessageAction', value: create(proto.UserMessageActionSchema, { userMessage: createCursorUserMessage(prompt.content, promptText, randomUUID(), images) }) }
     : { case: 'resumeAction', value: create(proto.ResumeActionSchema, {}) } });
-  if (!promptText && !history.length) throw failure('Cursor request has no user message.', 'INVALID_REQUEST');
+  if (!promptText && !promptHasImages && !history.length) throw failure('Cursor request has no user message.', 'INVALID_REQUEST');
   const modelDetails = create(proto.ModelDetailsSchema, { modelId: route.detailsId, displayModelId: route.detailsId, displayName: route.detailsId, ...(route.maxMode ? { maxMode: true } : {}) });
   const requestedModel = create(proto.RequestedModelSchema, { modelId: route.modelId, maxMode: route.maxMode === true,
     parameters: route.parameters.map(parameter => create(proto.RequestedModel_ModelParameterbytesSchema, parameter)) });

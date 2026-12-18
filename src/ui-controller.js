@@ -3,7 +3,7 @@ import { PROVIDER, failure } from './options.js';
 import { REAUTH_RECORD, matchesGrant } from './auth.js';
 import { projectUsage } from './usage.js';
 
-export function projectModels(catalog, usage) {
+function projectModels(catalog, usage) {
   return catalog.slice(0, 256).map(model => {
     const spent = usage?.models?.[model.id];
     return {
@@ -12,6 +12,7 @@ export function projectModels(catalog, usage) {
       efforts: model.efforts.slice(0, 16),
       ...(model.defaultEffort ? { defaultEffort: model.defaultEffort } : {}),
       isDefault: model.isDefault === true,
+      ...(model.supportsImages === true ? { supportsImages: true } : {}),
       ...(spent ? { spentCents: Math.round(spent) } : {}),
     };
   });
@@ -33,7 +34,7 @@ export function createUiController({ authorization, credentials, key, adapter, o
           () => { if (!adapter.catalog.length) catalogError = 'Signed in, but no Cursor models were loaded. Try Refresh.'; },
           () => { catalogError = 'Signed in, but the Cursor model catalog could not be loaded. Try Refresh.'; }),
         // Usage is optional: the card reports it as unavailable instead of failing the account status.
-        adapter.readUsage ? adapter.readUsage().catch(() => undefined) : undefined,
+        adapter.readUsage().catch(() => undefined),
       ]);
       report = results[1];
       // Discovery may have refreshed or retired the grant; report the record as it is now.
@@ -92,7 +93,7 @@ export function createUiController({ authorization, credentials, key, adapter, o
       if (endpoint === 'refresh') {
         if (attempt?.state === 'pending') throw failure('Wait for sign-in to finish before refreshing.', 'INVALID_REQUEST');
         // The catalog and the spend report are independent reads, so they refresh together.
-        await Promise.all([adapter.refreshCatalog({ force: true }), adapter.readUsage ? adapter.readUsage({ force: true }).catch(() => {}) : undefined]);
+        await Promise.all([adapter.refreshCatalog({ force: true }), adapter.readUsage({ force: true }).catch(() => {})]);
         onCatalog();
         if (attempt) attempt.error = undefined;
         return status();

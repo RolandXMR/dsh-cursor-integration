@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { discoverModels, legacyCatalog, resolveRoute, richCatalog } from '../src/models.js';
-import { buildRunRequest, normalizeCallId, orderedHistory } from '../src/request.js';
+import { buildRunRequest, mcpResultFromToolMessage, normalizeCallId, orderedHistory } from '../src/request.js';
 import { FrameDecoder, classifyEndStream, frame } from '../src/wire.js';
 import { create, fromBinary, toBinary } from '../src/vendor/protobuf.js';
 import * as proto from '../src/vendor/cursor-proto.js';
@@ -116,6 +116,82 @@ test('run request carries the prompt as the action and history as Cursor turns a
   assert.deepEqual(orderedHistory(messages).prompt.content[0].text, 'second');
 });
 
+test('model image capability honors explicit flags and verified Cursor families', () => {
+  const models = richCatalog({ models: [
+    { name: 'gpt-5', clientDisplayName: 'GPT-5', supportsAgent: true, variants: [] },
+    { name: 'claude-4', supportsAgent: true, supportsImages: false, variants: [] },
+    { name: 'custom-vision', supportsAgent: true, supportsImages: true, variants: [] },
+    { name: 'kimi-k3-high', supportsAgent: true, variants: [] },
+    { name: 'cursor-grok-4.5', supportsAgent: true, variants: [] },
+    { name: 'composer-2.5', supportsAgent: true, variants: [] },
+    { name: 'composer-2.50', supportsAgent: true, variants: [] },
+    { name: 'cursor-grok-5', supportsAgent: true, variants: [] },
+    { name: 'k3-256k', supportsAgent: true, variants: [] },
+    { name: 'plain', supportsAgent: true, variants: [] },
+  ] });
+  const byId = Object.fromEntries(models.map(model => [model.id, model]));
+  assert.equal(byId['gpt-5'].supportsImages, true);
+  assert.equal(byId['claude-4'].supportsImages, false);
+  assert.equal(byId['custom-vision'].supportsImages, true);
+  for (const id of ['kimi-k3-high', 'cursor-grok-4.5', 'composer-2.5']) assert.equal(byId[id].supportsImages, true, id);
+  for (const id of ['composer-2.50', 'cursor-grok-5', 'k3-256k', 'plain']) assert.equal(byId[id].supportsImages, false, id);
+  const legacy = legacyCatalog({ models: [{ modelId: 'claude-4' }, { modelId: 'composer-3' }] });
+  assert.deepEqual(legacy.map(model => [model.id, model.supportsImages]), [['claude-4', true], ['composer-3', false]]);
+});
+test('run request carries image attachments in action, root history and turns', () => {
+  const imageRef = { attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 3, width: 2, height: 2, name: 'shot.png' };
+  const version = { data: Uint8Array.from([1, 2, 3]), mediaType: 'image/png', width: 2, height: 2, bytes: 3 };
+  const images = new Map([[imageRef.attachmentId, version]]);
+  const route = { modelId: 'gpt-img', detailsId: 'gpt-img', parameters: [], maxMode: false };
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: 'first' }, { type: 'image', attachment: imageRef }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'seen' }] },
+    { role: 'user', content: [{ type: 'text', text: 'next' }, { type: 'image', attachment: imageRef }] },
+  ];
+  const { runRequest, blobs } = buildRunRequest({ messages }, route, { conversationId: 'conv', images });
+  const wire = fromBinary(proto.AgentRunRequestSchema, toBinary(proto.AgentRunRequestSchema, runRequest));
+  const userMessage = wire.action.action.value.userMessage;
+  assert.equal(userMessage.text, 'next');
+  assert.equal(userMessage.selectedContext.selectedImages.length, 1);
+  const selected = userMessage.selectedContext.selectedImages[0];
+  assert.equal(selected.mimeType, 'image/png');
+  assert.equal(selected.dataOrBlobId.case, 'data');
+  assert.deepEqual([...selected.dataOrBlobId.value], [1, 2, 3]);
+  const root = wire.conversationState.rootPromptMessagesJson.map(id => JSON.parse(Buffer.from(blobs.get(Buffer.from(id).toString('hex'))).toString()));
+  assert.deepEqual(root.find(entry => entry.role === 'user' && Array.isArray(entry.content)).content, [
+    { type: 'text', text: 'first' }, { type: 'image', image: 'AQID', mediaType: 'image/png' },
+  ]);
+  assert.equal(wire.conversationState.turns.length, 1);
+  const turn = fromBinary(proto.ConversationTurnStructureSchema, blobs.get(Buffer.from(wire.conversationState.turns[0]).toString('hex')));
+  const turnUser = fromBinary(proto.UserMessageSchema, blobs.get(Buffer.from(turn.turn.value.userMessage).toString('hex')));
+  assert.equal(turnUser.text, 'first');
+  assert.equal(turnUser.selectedContext.selectedImages.length, 1);
+  assert.equal(turnUser.selectedContext.selectedImages[0].mimeType, 'image/png');
+});
+test('image-only user turns and MCP tool result images are encoded', () => {
+  const imageRef = { attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 3, width: 2, height: 2, name: 'shot.png' };
+  const version = { data: Uint8Array.from([1, 2, 3]), mediaType: 'image/png', width: 2, height: 2, bytes: 3 };
+  const images = new Map([[imageRef.attachmentId, version]]);
+  const route = { modelId: 'gpt-img', detailsId: 'gpt-img', parameters: [], maxMode: false };
+  const messages = [{ role: 'user', content: [{ type: 'image', attachment: imageRef }] }];
+  assert.equal(orderedHistory(messages).prompt.content[0].type, 'image');
+  const { runRequest } = buildRunRequest({ messages }, route, { images });
+  const wire = fromBinary(proto.AgentRunRequestSchema, toBinary(proto.AgentRunRequestSchema, runRequest));
+  assert.equal(wire.action.action.case, 'userMessageAction');
+  assert.equal(wire.action.action.value.userMessage.text, '');
+  assert.equal(wire.action.action.value.userMessage.selectedContext.selectedImages.length, 1);
+  assert.throws(() => buildRunRequest({ messages }, route), { code: 'UNSUPPORTED_CONTENT' });
+  const result = mcpResultFromToolMessage({ role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'done' }, { type: 'image', attachment: imageRef }], isError: false }, images);
+  const decoded = fromBinary(proto.McpResultSchema, toBinary(proto.McpResultSchema, result));
+  assert.equal(decoded.result.case, 'success');
+  const items = decoded.result.value.content;
+  assert.equal(items.length, 3);
+  assert.equal(items[0].content.value.text, 'done');
+  assert.match(items[1].content.value.text, /Image shot[.]png/u);
+  assert.equal(items[2].content.case, 'image');
+  assert.deepEqual([...items[2].content.value.data], [1, 2, 3]);
+  assert.equal(items[2].content.value.mimeType, 'image/png');
+});
 test('frame decoder handles split frames and rejects oversize or compressed frames', () => {
   const decoder = new FrameDecoder(1024);
   const bytes = Buffer.concat([frame(Buffer.from('abc')), frame(Buffer.from('de'), 2)]);

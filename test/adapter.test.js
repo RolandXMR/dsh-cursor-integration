@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createAdapterClass } from '../src/adapter.js';
+import { metricsProjection } from '../src/response-metrics.js';
 import { CursorRun } from '../src/session.js';
 import { decodeJsonValue } from '../src/vendor/protobuf.js';
 import { collect, create, fakeCursor, options, proto, tick } from './helpers.js';
@@ -55,6 +56,18 @@ test('streams text and reasoning, then usage before finish', async () => {
   assert.deepEqual(chunks.at(-1).reason, { kind: 'stop' });
 });
 
+test('withheld Cursor metrics preserve cache-write buckets and reject inconsistent samples', () => {
+  const event = (turn, provider = 'cursor') => ({ type: 'assistant/message', data: { message: { source: {
+    provider, replayState: { response: { cursorResponseMetrics: { turn } } },
+  } } } });
+  const state = metricsProjection.apply(metricsProjection.init(), event({ input: 100, output: 5, cacheRead: 40, cacheWrite: 10 }));
+  assert.deepEqual(metricsProjection.wire.viewSchema.parse(state), {
+    input: 100, output: 5, cacheRead: 40, cacheWrite: 10, knownCacheInput: 100,
+  });
+  assert.equal(metricsProjection.apply(state, event({ input: 100, output: 5, cacheRead: 40, cacheWrite: 10 }, 'other')), state);
+  assert.equal(metricsProjection.apply(state, event({ input: 100, output: 5, cacheRead: 40, cacheWrite: 70 })), state);
+});
+
 test('answers requestContext with DSH tools and system rules; serves blobs from the request', async () => {
   const { adapter, cursor } = setup();
   const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [system, user('hi')], tools, sessionId: 's' }));
@@ -107,6 +120,7 @@ test('hands MCP calls to DSH, parks the run, and resumes it with the logged resu
   assert.equal(tail.find(chunk => chunk.type === 'text-delta').text, 'Done.');
   assert.equal(tail.at(-1).reason.kind, 'stop');
   assert.equal(tail.some(chunk => chunk.type === 'usage'), false, 'turn totals must not become a last-step context sample');
+  assert.deepEqual(tail.at(-1).replayState.response.cursorResponseMetrics.turn, { input: 10, output: 5, cacheRead: null, cacheWrite: 0 });
 });
 
 test('a compacted history rebuilds a fresh run with logged results and keeps step context out of the action', async () => {
@@ -201,6 +215,68 @@ test('model listing and resolution expose account models and efforts', async () 
   assert.deepEqual(await signedOut.adapter.listModels('cursor'), []);
 });
 
+const imageRef = { attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 3, width: 2, height: 2, name: 'shot.png' };
+const imageVersion = { data: Uint8Array.from([1, 2, 3]), mediaType: 'image/png', width: 2, height: 2, bytes: 3 };
+const imageAttachments = { async readImageRequest(ref) { assert.equal(ref.attachmentId, imageRef.attachmentId); return imageVersion; } };
+const imageCatalog = [{ ...catalog[0], id: 'gpt-img', name: 'GPT Image', supportsImages: true }];
+test('image-capable Cursor models advertise modalities and send selectedImages', async () => {
+  const { adapter, cursor } = setup({ discover: async () => imageCatalog, resolveAttachments: () => imageAttachments });
+  assert.deepEqual((await adapter.listModels('cursor'))[0].inputModalities, ['text', 'image']);
+  assert.deepEqual((await adapter.resolveModel('cursor', 'gpt-img')).inputModalities, ['text', 'image']);
+  const messages = [system, { role: 'user', id: 'm1', content: [{ type: 'text', text: 'look' }, { type: 'image', attachment: imageRef }], source: { kind: 'user' } }];
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-img', messages, sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const run = cursor.runs[0]; const server = cursor.server(run);
+  const request = (await server.waitFor(message => message.message.case === 'runRequest')).message.value;
+  assert.equal(request.action.action.case, 'userMessageAction');
+  const userMessage = request.action.action.value.userMessage;
+  assert.equal(userMessage.text, 'look');
+  assert.equal(userMessage.selectedContext.selectedImages.length, 1);
+  const selected = userMessage.selectedContext.selectedImages[0];
+  assert.equal(selected.mimeType, 'image/png');
+  assert.equal(selected.dataOrBlobId.case, 'data');
+  assert.deepEqual([...selected.dataOrBlobId.value], [1, 2, 3]);
+  server.text('ok'); server.turnEnded(); server.endOk();
+  assert.equal((await done).at(-1).reason.kind, 'stop');
+});
+test('Cursor image input without the attachment service fails before dispatch', async () => {
+  const { adapter, cursor } = setup({ discover: async () => imageCatalog });
+  const chunks = await collect(adapter.stream({ provider: 'cursor', model: 'gpt-img', messages: [{ role: 'user', content: [{ type: 'image', attachment: imageRef }] }], sessionId: 's' }));
+  assert.equal(chunks.at(-1).reason.failure.code, 'UNSUPPORTED_CONTENT');
+  assert.equal(cursor.runs.length, 0);
+});
+test('parked Cursor runs answer tool calls with image content', async () => {
+  const { adapter, cursor } = setup({ discover: async () => imageCatalog, resolveAttachments: () => imageAttachments });
+  const messages = [system, user('read it')];
+  const first = collect(adapter.stream({ provider: 'cursor', model: 'gpt-img', messages, tools, sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const run = cursor.runs[0]; const server = cursor.server(run);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.mcp(9, 'call_1', 'read_file', { path: 'a.txt' }); server.listed(1);
+  const chunks = await first; const call = chunks.find(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call').block;
+  const assistant = { role: 'assistant', id: 'a1', content: [{ type: 'text', text: 'Reading.' }, call], source: { kind: 'model', provider: 'cursor', model: 'gpt-img' } };
+  const result = { role: 'tool', id: 't1', toolCallId: 'call_1', content: [{ type: 'text', text: 'file body' }, { type: 'image', attachment: imageRef }], isError: false, source: { kind: 'tool' } };
+  const second = collect(adapter.stream({ provider: 'cursor', model: 'gpt-img', messages: [...messages, assistant, result], tools, sessionId: 's' }));
+  const reply = (await server.waitFor(message => message.message.case === 'execClientMessage' && message.message.value.id === 9)).message.value;
+  assert.equal(reply.message.case, 'mcpResult');
+  assert.equal(reply.message.value.result.case, 'success');
+  const content = reply.message.value.result.value.content;
+  assert.equal(content.length, 3);
+  assert.equal(content[0].content.value.text, 'file body');
+  assert.match(content[1].content.value.text, /Image shot[.]png/u);
+  assert.equal(content[2].content.case, 'image');
+  assert.deepEqual([...content[2].content.value.data], [1, 2, 3]);
+  server.text('Done.'); server.turnEnded(); server.endOk();
+  await second;
+});
+test('Cursor image request budget reports offloadImages before network dispatch', async () => {
+  const { adapter, cursor } = setup({ discover: async () => imageCatalog, resolveAttachments: () => imageAttachments });
+  const content = Array.from({ length: 51 }, () => ({ type: 'image', attachment: imageRef }));
+  const chunks = await collect(adapter.stream({ provider: 'cursor', model: 'gpt-img', messages: [{ role: 'user', content }], sessionId: 's' }));
+  assert.equal(chunks.at(-1).reason.failure.code, 'IMAGE_OFFLOAD_REQUIRED');
+  assert.equal(chunks.at(-1).reason.failure.offloadImages, 10);
+  assert.equal(cursor.runs.length, 0);
+});
 test('keeps the last good catalog on a transient discovery failure', async () => {
   let calls = 0;
   const { adapter } = setup({ discover: async () => (++calls === 1 ? catalog : null) });
@@ -652,6 +728,7 @@ test('internally multi-step Cursor turns omit cumulative usage even without a DS
   const chunks = await done;
   assert.equal(chunks.at(-1).reason.kind, 'stop');
   assert.equal(chunks.some(chunk => chunk.type === 'usage'), false);
+  assert.deepEqual(chunks.at(-1).replayState.response.cursorResponseMetrics.turn, { input: 891445, output: 37493, cacheRead: null, cacheWrite: 0 });
 });
 
 test('invalid Cursor cache totals never fabricate uncached input', async () => {

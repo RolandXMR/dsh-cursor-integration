@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { CURSOR_CLIENT_ID, CURSOR_LOGIN_URL, PATHS, failure } from './options.js';
 
 /** Refresh this long before the access token's own expiry. */
-export const REFRESH_AHEAD_MS = 5 * 60 * 1000;
+const REFRESH_AHEAD_MS = 5 * 60 * 1000;
 const POLL_BASE_DELAY_MS = 1000;
 const POLL_MAX_DELAY_MS = 10_000;
 const PROFILE_TIMEOUT_MS = 3000;
@@ -42,7 +42,7 @@ export function openBrowser(url, { platform = process.platform, spawnImpl = spaw
   } catch { return false; }
 }
 
-export function decodeJwtPayload(token) {
+function decodeJwtPayload(token) {
   try {
     const part = String(token).split('.')[1];
     if (!part) return undefined;
@@ -51,12 +51,12 @@ export function decodeJwtPayload(token) {
   } catch { return undefined; }
 }
 
-export function tokenExpiry(token, now = Date.now()) {
+function tokenExpiry(token, now = Date.now()) {
   const exp = decodeJwtPayload(token)?.exp;
   return Number.isFinite(exp) && exp > 0 ? exp * 1000 : now + 60 * 60 * 1000;
 }
 
-export function tokenSubject(token) {
+function tokenSubject(token) {
   const sub = decodeJwtPayload(token)?.sub;
   return typeof sub === 'string' && sub.trim() ? sub.trim() : undefined;
 }
@@ -104,7 +104,7 @@ export async function pollLogin(options, { uuid, verifier, signal, fetchImpl = f
 }
 
 /** Account e-mail from Cursor's own profile RPC; a failed lookup just leaves it off. */
-export async function fetchAccountEmail(options, access, { fetchImpl = fetch, signal } = {}) {
+async function fetchAccountEmail(options, access, { fetchImpl = fetch, signal } = {}) {
   const subject = tokenSubject(access);
   if (!subject) return undefined;
   try {
@@ -120,7 +120,7 @@ export async function fetchAccountEmail(options, access, { fetchImpl = fetch, si
   } catch { return undefined; }
 }
 
-export function grantRecord({ access, refresh, email }, now = Date.now()) {
+function grantRecord({ access, refresh, email }, now = Date.now()) {
   return { kind: 'grant', payload: {
     version: 1, mode: 'cursor-oauth', access, refresh,
     expires: tokenExpiry(access, now), ...(tokenSubject(access) ? { subject: tokenSubject(access) } : {}), ...(email ? { email } : {}),

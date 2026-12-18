@@ -9,9 +9,23 @@ const EFFORT_NAMES = { off: 'Off', none: 'None', minimal: 'Minimal', low: 'Low',
 
 const slug = value => String(value).toLowerCase().replace(/[^a-z0-9.]+/gu, '-').replace(/^-+|-+$/gu, '');
 const text = value => (typeof value === 'string' ? value.trim() : '');
+const CURSOR_MULTIMODAL_ID_PATTERN = /claude|gemini|gpt-|codex/iu;
+const CURSOR_GROK_4_MULTIMODAL_ID_PATTERN = /^cursor-grok-4(?:[.:_-]|$)/iu;
+const CURSOR_COMPOSER_25_MULTIMODAL_ID_PATTERN = /^composer-2[.]5(?:[.:_-]|$)/iu;
+const CURSOR_KIMI_K3_MULTIMODAL_ID_PATTERN = /(?:^|[/._-])kimi[-_.]?k3(?:[-_.]|$)/iu;
+
+/** Use Cursor's explicit supportsImages flag when present; otherwise infer only verified multimodal families. */
+function cursorModelSupportsImages(id, explicit) {
+  if (typeof explicit === 'boolean') return explicit;
+  const value = text(id);
+  return Boolean(value) && (CURSOR_MULTIMODAL_ID_PATTERN.test(value)
+    || CURSOR_GROK_4_MULTIMODAL_ID_PATTERN.test(value)
+    || CURSOR_COMPOSER_25_MULTIMODAL_ID_PATTERN.test(value)
+    || CURSOR_KIMI_K3_MULTIMODAL_ID_PATTERN.test(value));
+}
 
 /** Map one variant's reasoning parameters onto an adapter-owned effort id. */
-export function variantEffort(parameters) {
+function variantEffort(parameters) {
   const thinking = parameters.find(parameter => parameter.id === 'thinking')?.value.toLowerCase();
   const raw = parameters.find(parameter => REASONING_PARAMETERS.has(parameter.id) && parameter.id !== 'thinking')?.value;
   if (raw !== undefined) {
@@ -76,6 +90,7 @@ export function richCatalog(available, defaultModel) {
       lanes.get(key).entries.push(entry);
     }
     const onlyMax = [...lanes.values()].every(lane => lane.maxMode);
+    const supportsImages = cursorModelSupportsImages(baseId, details.supportsImages);
     for (const lane of lanes.values()) {
       const suffixes = [];
       const labels = [];
@@ -108,6 +123,7 @@ export function richCatalog(available, defaultModel) {
       models.push({
         id, name: lane.maxMode ? `${baseLabel} Max` : baseLabel,
         ...(text(details.tagline) ? { description: text(details.tagline).slice(0, 300) } : {}),
+        supportsImages,
         ...(Number.isSafeInteger(context) && context > 0 ? { contextWindow: context } : {}),
         efforts, ...(preferred?.effort && efforts.includes(preferred.effort) ? { defaultEffort: preferred.effort } : {}),
         routes, isDefault: Boolean(defaultSlug) && lane.entries.some(entry => entry.detailsId === defaultSlug || baseId === defaultSlug) && lane.maxMode === Boolean(defaultModel?.maxMode),
@@ -126,6 +142,7 @@ export function legacyCatalog(usable, defaultModel) {
     seen.add(id);
     models.push({
       id, name: text(details.displayName) || text(details.displayModelId) || id, efforts: [],
+      supportsImages: cursorModelSupportsImages(id, details.supportsImages),
       routes: { '': { modelId: id, detailsId: id, parameters: [], maxMode: details.maxMode === true } },
       isDefault: text(defaultModel?.modelId) === id,
     });
@@ -133,7 +150,7 @@ export function legacyCatalog(usable, defaultModel) {
   return models;
 }
 
-export function sortCatalog(models) {
+function sortCatalog(models) {
   return models.toSorted((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 }
 
