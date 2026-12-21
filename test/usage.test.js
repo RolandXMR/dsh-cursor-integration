@@ -79,6 +79,9 @@ test('recentSpend reports the last seven UTC days, newest first, with unreported
   const days = recentSpend(report, 15 * DAY + 5 * 3600_000);
   assert.deepEqual(days.map(day => [day.day / DAY, day.spendCents]), [[15, 125], [14, 0], [13, 0], [12, 0], [11, 0], [10, 0], [9, 300]]);
   assert.deepEqual(recentSpend(undefined, 15 * DAY).map(day => day.spendCents), [0, 0, 0, 0, 0, 0, 0]);
+  // Fractional cents are rounded once per day, after summing, so the strict Remote contract still accepts the report.
+  const fractional = recentSpend({ rows: [on(15, 'a', 0.4), on(15, 'b', 0.4), on(14, 'a', 0.5)] }, 15 * DAY);
+  assert.deepEqual(fractional.map(day => day.spendCents), [1, 1, 0, 0, 0, 0, 0]);
 });
 
 test('readUsage caches the report per account and is invalidated with the catalog', async () => {

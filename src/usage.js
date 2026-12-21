@@ -84,5 +84,7 @@ export function recentSpend(report, now = Date.now()) {
     const index = today - Math.floor(epoch(row?.day) / DAY_MS);
     if (index >= 0 && index < days.length) days[index].spendCents += cents(row?.spendCents);
   }
+  // The Remote contract accepts whole cents; round each day once its rows are summed.
+  for (const day of days) day.spendCents = Math.round(day.spendCents);
   return days;
 }

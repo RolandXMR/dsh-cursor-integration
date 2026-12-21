@@ -136,8 +136,8 @@ function toolsRule(tools = []) {
   ].join('\n');
 }
 
-function requestRules(options) {
-  const rule = toolsRule(options.tools);
+function requestRules(options, toolRule = toolsRule(options.tools)) {
+  const rule = toolRule;
   return [...systemTexts(options), ...(rule ? [rule] : [])].filter(text => text.trim()).map((content, index) => create(proto.CursorRuleSchema, {
     fullPath: `/dsh/system-prompt/${index}.mdc`, content, source: proto.CursorRuleSource.USER,
     type: create(proto.CursorRuleTypeSchema, { type: { case: 'global', value: create(proto.CursorRuleTypeGlobalSchema, {}) } }),
@@ -366,8 +366,8 @@ export function buildRunRequest(options, route, { conversationId = randomUUID(),
   const { history, prompt } = orderedHistory(options.messages);
   const root = [...systemIds, ...rootPromptEntries(history, blobs, images)];
   // With history, the server does not rebuild `<rules>` from requestContext; carry it after the system entries.
-  const rules = requestRules(options);
   const toolRule = toolsRule(options.tools);
+  const rules = requestRules(options, toolRule);
   if (root.length > systemIds.length && toolRule) {
     // System instructions are already present in systemIds; duplicating them here
     // makes the actual context larger than the DSH request being measured.

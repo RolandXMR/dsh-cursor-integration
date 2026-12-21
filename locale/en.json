@@ -12,6 +12,7 @@
     "idleTimeoutMs": "Silent stream timeout in milliseconds",
     "parkedTimeoutMs": "Pending DSH tool result timeout in milliseconds",
     "modelCacheMs": "Model catalog cache duration in milliseconds",
+    "fallbackContextWindow": "Context window used when Cursor reports none",
     "maxFrameBytes": "Maximum protocol frame bytes",
     "maxParkedRuns": "Maximum simultaneous paused runs",
     "auxiliaryProvider": "Provider for bounded title and compaction calls (optional)",

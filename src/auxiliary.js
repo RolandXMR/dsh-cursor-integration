@@ -1,9 +1,8 @@
-import { PROVIDER, failure } from './options.js';
+import { failure } from './options.js';
 
 /** Opt-in routing for DSH's bounded auxiliary calls (titles, compaction); never drop a requested token cap. */
 export function createBoundedAuxiliaryStream(options, llm) {
   if (!options.auxiliaryProvider || !options.auxiliaryModel) return undefined;
-  if (options.auxiliaryProvider === PROVIDER) throw failure('The auxiliary provider must not route back to Cursor.', 'INVALID_CONFIG');
   return async function* boundedAuxiliaryStream(request) {
     if (!['session-title', 'compaction', 'timeline-report'].includes(request.purpose) || !Number.isSafeInteger(request.maxTokens) || request.maxTokens <= 0) {
       throw failure('Explicit auxiliary routing is limited to bounded DSH title, compaction and Timeline calls.', 'UNSUPPORTED_OPTION');

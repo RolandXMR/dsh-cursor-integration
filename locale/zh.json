@@ -12,6 +12,7 @@
     "idleTimeoutMs": "流无响应超时（毫秒）",
     "parkedTimeoutMs": "等待 DSH 工具结果的超时（毫秒）",
     "modelCacheMs": "模型目录缓存时长（毫秒）",
+    "fallbackContextWindow": "Cursor 未报告上下文窗口时使用的窗口大小",
     "maxFrameBytes": "协议帧最大字节数",
     "maxParkedRuns": "同时暂停的运行上限",
     "auxiliaryProvider": "用于标题与压缩的提供方（可选）",

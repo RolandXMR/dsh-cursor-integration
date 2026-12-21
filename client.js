@@ -223,8 +223,6 @@ window.__ModuleLoader__.load({
       if (value >= 1_000) return `${Number((value / 1_000).toFixed(0))}K`;
       return String(value);
     }
-    const EFFORT_LABELS = { off: 'off', none: 'none', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
-    const effortLabel = effort => EFFORT_LABELS[effort] ?? effort;
     function formatMoney(cents) {
       return `$${(cents / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
     }
@@ -296,8 +294,8 @@ window.__ModuleLoader__.load({
           h('dl', { className: 'cp-model-details' },
             field(t('context'), model.contextWindow ? `${model.contextWindow.toLocaleString()} tokens` : t('notReported'), t('cursorContext')),
             field(t('spent'), model.spentCents === undefined ? t('noUsage') : formatMoney(model.spentCents), t('spentTitle')),
-            field(t('reasoning'), model.efforts.length ? model.efforts.map(effortLabel).join(' · ') : t('noControl'), t('cursorReasoning')),
-            model.defaultEffort ? field(t('defaultEffort'), effortLabel(model.defaultEffort), t('cursorReasoning')) : null,
+            field(t('reasoning'), model.efforts.length ? model.efforts.join(' · ') : t('noControl'), t('cursorReasoning')),
+            model.defaultEffort ? field(t('defaultEffort'), model.defaultEffort, t('cursorReasoning')) : null,
             model.supportsImages === true ? field(t('imageInput'), t('imageInputSupported'), t('imageInputTitle')) : null))));
     }
     function Panel({ remote, t, formatDate }) {

@@ -105,8 +105,9 @@ export function richCatalog(available, defaultModel) {
         if (!(lane.maxMode && parameter.id === 'context')) labels.push(suffix.replace(/-/gu, ' '));
       }
       if (lane.maxMode && !onlyMax) suffixes.push('max-mode');
-      let id = [baseId, ...suffixes.filter(Boolean)].join('-');
-      for (let n = 2; claimed.has(id); n++) id = `${[baseId, ...suffixes].join('-')}-${n}`;
+      const parts = [baseId, ...suffixes.filter(Boolean)];
+      let id = parts.join('-');
+      for (let n = 2; claimed.has(id); n++) id = `${parts.join('-')}-${n}`;
       claimed.add(id);
       const baseLabel = labels.length ? `${baseName} (${labels.join(', ')})` : baseName;
       const routes = {}; const efforts = [];
