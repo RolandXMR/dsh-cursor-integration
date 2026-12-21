@@ -69,3 +69,20 @@ export function projectUsage(report, catalog) {
   return { start: report.start, end: report.end, spentCents: Math.round(spentCents),
     ...(report.limitCents ? { limitCents: report.limitCents } : {}), models };
 }
+
+const DAY_MS = 86_400_000;
+
+/**
+ * Dollars charged per day over the last seven reported days, newest first. Cursor buckets its
+ * report by UTC day, so the window is the seven UTC days ending with today's; days without a
+ * row are reported as zero.
+ */
+export function recentSpend(report, now = Date.now()) {
+  const today = Math.floor(now / DAY_MS);
+  const days = Array.from({ length: 7 }, (_, offset) => ({ day: (today - offset) * DAY_MS, spendCents: 0 }));
+  for (const row of Array.isArray(report?.rows) ? report.rows : []) {
+    const index = today - Math.floor(epoch(row?.day) / DAY_MS);
+    if (index >= 0 && index < days.length) days[index].spendCents += cents(row?.spendCents);
+  }
+  return days;
+}

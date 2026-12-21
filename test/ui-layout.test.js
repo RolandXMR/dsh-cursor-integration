@@ -8,17 +8,47 @@ const root = resolve(import.meta.dirname, '..');
 const source = readFileSync(resolve(root, 'client.js'), 'utf8');
 // Pure source/formatting tests only. This does not emulate React/DOM or verify rendering.
 const dictionaries = vm.runInNewContext(`${source.slice(source.indexOf('    const dictionaries = '), source.indexOf('    const css = '))}\ndictionaries`);
-const helpers = vm.runInNewContext(`${source.slice(source.indexOf('    function formatMoney('), source.indexOf('    function ModelList('))}\n({ formatSpent, combineUsageMetrics, formatCompactTokens, formatExactTokens, formatUsagePercent })`);
+// A stub createElement lets the pure render helpers run without React.
+const helpers = vm.runInNewContext(`const React = { Fragment: 'fragment' }; const h = (type, props, ...children) => ({ type, props, children });\n${source.slice(source.indexOf('    function formatMoney('), source.indexOf('    function ModelList('))}\n({ formatSpent, spendBreakdown, combineUsageMetrics, formatCompactTokens, formatExactTokens, formatUsagePercent })`);
 const formatSpent = helpers.formatSpent;
 const money = cents => `$${(cents / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 test('account and spend render as labelled blocks instead of text lines', () => {
-  assert.match(source, /h\('dl', \{ className: 'cp-facts' \}, facts\.map\(fact => h\('div', \{ className: 'cp-fact', key: fact\.key, title: fact\.title \},\s*h\('dt', null, fact\.label\), h\('dd', null, fact\.value\)\)\)\)/u);
+  assert.match(source, /h\('dl', \{ className: 'cp-facts' \}, facts\.map\(fact => h\('div', \{ className: 'cp-fact', key: fact\.key, 'data-pop': fact\.pop \? '' : undefined,\s*tabIndex: fact\.pop \? 0 : undefined, 'aria-describedby': fact\.pop \? popId : undefined, title: fact\.pop \? undefined : fact\.title \},\s*h\('dt', null, fact\.label\), h\('dd', null, fact\.value,\s*fact\.pop \? h\('div', \{ className: 'cp-pop', role: 'tooltip', id: popId \}, h\('div', \{ className: 'cp-pop-in' \}, fact\.pop\)\) : null\)\)\)\)/u);
   assert.match(source, /\{ key: 'account', label: t\('account'\), value: status\.email \}/u);
-  assert.match(source, /\{ key: 'spent', label: t\('spent'\), value: formatSpent\(status\.usage\), title: `\$\{t\('resets'\)/u);
+  assert.match(source, /\{ key: 'spent', label: t\('spent'\), value: formatSpent\(status\.usage\),\s*pop: status\.usage\.recentDays\?\.length \? spendBreakdown\(\{ usage: status\.usage, t, formatDate \}\) : undefined,/u);
   assert.doesNotMatch(source, /cp-intro|cp-account|formatCycle|t\('intro'\)/u);
   assert.match(source, /\.cp-facts\{display:grid;grid-template-columns:repeat\(2,minmax\(0,1fr\)\);gap:8px;margin:16px 0 0\}/u);
   assert.match(source, /\.cp-fact\{[^}]*border:1px solid var\(--cp-border\);border-radius:var\(--dsw-radius-md,12px\)/u);
+});
+
+test('hover breakdown lists the last seven days with their total and the reset date', () => {
+  const t = key => dictionaries.en[key];
+  const recentDays = [{ day: 15 * 86400000, spendCents: 125 }, { day: 14 * 86400000, spendCents: 0 }, { day: 13 * 86400000, spendCents: 4940 }];
+  const usage = { spentCents: 5065, start: 1, end: 2 * 86400000, limitCents: 100000, recentDays };
+  const zones = [];
+  const formatDate = (date, options) => { zones.push(options.timeZone); return `D${date / 86400000}`; };
+  // Objects come from another vm context, so compare plain data.
+  const plain = value => JSON.parse(JSON.stringify(value));
+  const [head, reset, rows] = plain(helpers.spendBreakdown({ usage, t, formatDate })).children;
+  assert.deepEqual(head, { type: 'div', props: { className: 'cp-pop-head' }, children: [
+    { type: 'span', props: null, children: ['Last 7 days'] },
+    { type: 'span', props: { className: 'cp-pop-value' }, children: ['$50.65'] }] });
+  assert.deepEqual(reset, { type: 'p', props: { className: 'cp-pop-reset' }, children: ['Resets D2'] });
+  assert.deepEqual(rows.children.flat().map(row => [row.children[0].children, row.children[1].children]), [
+    [['D15', { type: 'span', props: { className: 'cp-pop-today' }, children: [' (Today)'] }], ['$1.25']],
+    // The stub keeps the null "today" marker that React would drop.
+    [['D14', null], ['$0.00']],
+    [['D13', null], ['$49.40']],
+  ]);
+  assert.deepEqual(zones, [undefined, 'UTC', 'UTC', 'UTC']);
+});
+
+test('the spent block reveals its breakdown on hover or focus', () => {
+  assert.match(source, /@media \(hover:hover\)\{\.cp-fact\[data-pop\]:hover\{[^}]*\}\.cp-fact\[data-pop\]:hover \.cp-pop\{opacity:1;visibility:visible;transform:none;pointer-events:auto\}\}/u);
+  assert.match(source, /\.cp-fact\[data-pop\]:focus-within \.cp-pop\{opacity:1;visibility:visible;transform:none;pointer-events:auto\}/u);
+  assert.match(source, /\.cp-pop\{position:absolute;z-index:20;top:100%;[^}]*padding-top:6px;[^}]*pointer-events:none\}/u);
+  assert.match(source, /\.cp-fact\{position:relative;min-width:0;/u);
 });
 
 test('every label is localized in both languages and the removed intro labels are gone', () => {

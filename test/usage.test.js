@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createAdapterClass } from '../src/adapter.js';
 import { createUiController } from '../src/ui-controller.js';
-import { fetchUsage, matchLane, projectUsage } from '../src/usage.js';
+import { fetchUsage, matchLane, projectUsage, recentSpend } from '../src/usage.js';
 import { options } from './helpers.js';
 
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
@@ -67,6 +67,20 @@ test('projectUsage reports Cursor spend per lane and over the whole cycle', () =
   assert.deepEqual(projectUsage({ start: 1, end: 2, rows: [{ category: 'flash' }] }, catalog), { start: 1, end: 2, spentCents: 0, models: {} });
 });
 
+test('recentSpend reports the last seven UTC days, newest first, with unreported days at zero', () => {
+  const DAY = 86_400_000;
+  const on = (day, category, spendCents) => ({ day: String(day * DAY), category, spendCents, totalTokens: '1000' });
+  const report = { start: 1, end: 2, rows: [
+    on(15, 'a', 100), on(15, 'b', 25), // today: two categories
+    on(9, 'a', 300), // the oldest day in the window
+    on(8, 'a', 400), // before the window
+    { day: 'nonsense', category: 'a', spendCents: 50 },
+  ] };
+  const days = recentSpend(report, 15 * DAY + 5 * 3600_000);
+  assert.deepEqual(days.map(day => [day.day / DAY, day.spendCents]), [[15, 125], [14, 0], [13, 0], [12, 0], [11, 0], [10, 0], [9, 300]]);
+  assert.deepEqual(recentSpend(undefined, 15 * DAY).map(day => day.spendCents), [0, 0, 0, 0, 0, 0, 0]);
+});
+
 test('readUsage caches the report per account and is invalidated with the catalog', async () => {
   let reports = 0;
   const tokens = { accessToken: async () => ({ access: 'tok', payload: { subject: 'u1' } }) };
@@ -85,15 +99,17 @@ test('readUsage caches the report per account and is invalidated with the catalo
 
 test('account status loads the catalog and the spend report together and carries per-model spend', async () => {
   const record = { kind: 'grant', payload: { version: 1, mode: 'cursor-oauth', access: 'a', refresh: 'r', expires: Date.now() + 1e6, subject: 'u1', email: 'me@example.com' } };
-  const report = { start: 1000, end: 2000, limitCents: 100000, rows: [row('gpt-x-high', 17688), row('flash', 68)] };
+  const DAY = 86_400_000;
+  const report = { start: 1000, end: 2000, limitCents: 100000, rows: [{ ...row('gpt-x-high', 17688), day: String(15 * DAY) }, row('flash', 68)] };
   let readBeforeCatalog;
   const adapter = { catalog: [], invalidate() {},
     listModels: async () => { await new Promise(resolve => setImmediate(resolve)); adapter.catalog = catalog; return catalog; },
     readUsage: async () => { readBeforeCatalog = adapter.catalog.length === 0; return report; } };
-  const controller = createUiController({ authorization: {}, credentials: { readRecord: async () => record }, key: 'k', adapter });
+  const controller = createUiController({ authorization: {}, credentials: { readRecord: async () => record }, key: 'k', adapter, now: () => 15 * DAY + 3600_000 });
   const status = await controller.call('status');
   assert.equal(readBeforeCatalog, true);
-  assert.deepEqual(status.usage, { spentCents: 17756, start: 1000, end: 2000, limitCents: 100000 });
+  assert.deepEqual(status.usage, { spentCents: 17756, start: 1000, end: 2000, limitCents: 100000,
+    recentDays: [{ day: 15 * DAY, spendCents: 17688 }, ...Array.from({ length: 6 }, (_, offset) => ({ day: (14 - offset) * DAY, spendCents: 0 }))] });
   assert.deepEqual(status.models.find(model => model.id === 'gpt-x'), { id: 'gpt-x', name: 'GPT X', efforts: ['low', 'high'], isDefault: false, spentCents: 17688 });
   assert.equal(status.models.find(model => model.id === 'flash').spentCents, 68);
   assert.equal(status.models.find(model => model.id === 'gpt-x-1m-max-mode').spentCents, undefined);
@@ -117,15 +133,21 @@ test('Host and Client Remote contracts are identical and validate the usage fiel
   assert.equal(host, client);
   const { parseUiStatus } = new Function(`${host}\nreturn { parseUiStatus };`)();
   const base = { configured: true, state: 'authorized', modelCount: 1 };
-  const status = parseUiStatus({ ...base, usage: { spentCents: 43074, start: 1, end: 2, limitCents: 100000 },
+  const recentDays = [{ day: 86400000, spendCents: 125 }, { day: 2 * 86400000, spendCents: 0 }];
+  const status = parseUiStatus({ ...base, usage: { spentCents: 43074, start: 1, end: 2, limitCents: 100000, recentDays },
     models: [{ id: 'a', name: 'A', efforts: [], spentCents: 100 }] });
-  assert.deepEqual(status.usage, { spentCents: 43074, start: 1, end: 2, limitCents: 100000 });
+  assert.deepEqual(status.usage, { spentCents: 43074, start: 1, end: 2, limitCents: 100000, recentDays });
   assert.deepEqual(status.models[0], { id: 'a', name: 'A', isDefault: false, efforts: [], spentCents: 100 });
   assert.equal(parseUiStatus({ ...base, usageUnavailable: true }).usageUnavailable, true);
   for (const invalid of [
     { ...base, usage: { spentCents: -1, start: 1, end: 2 } },
     { ...base, usage: { spentCents: 1, start: 2, end: 2 } },
     { ...base, usage: { spentCents: 1, start: 1, end: 2, limitCents: 0 } },
+    { ...base, usage: { spentCents: 1, start: 1, end: 2, recentDays: 'yes' } },
+    { ...base, usage: { spentCents: 1, start: 1, end: 2, recentDays: [{ day: 86400000 }] } },
+    { ...base, usage: { spentCents: 1, start: 1, end: 2, recentDays: [{ day: 0, spendCents: 1 }] } },
+    { ...base, usage: { spentCents: 1, start: 1, end: 2, recentDays: [{ day: 86400000, spendCents: -1 }] } },
+    { ...base, usage: { spentCents: 1, start: 1, end: 2, recentDays: Array.from({ length: 8 }, () => recentDays[0]) } },
     { ...base, usageUnavailable: 'yes' },
     { ...base, models: [{ id: 'a', name: 'A', spentCents: 1.5 }] },
   ]) assert.throws(() => parseUiStatus(invalid), /Invalid Cursor/);

@@ -52,9 +52,13 @@ window.__ModuleLoader__.load({
         const usage = value.usage;
         if (!usage || typeof usage !== 'object' || Array.isArray(usage) || !Number.isSafeInteger(usage.spentCents) || usage.spentCents < 0 || usage.spentCents > MAX_CENTS
             || !Number.isSafeInteger(usage.start) || !Number.isSafeInteger(usage.end) || usage.start <= 0 || usage.end <= usage.start
-            || (usage.limitCents !== undefined && (!Number.isSafeInteger(usage.limitCents) || usage.limitCents <= 0 || usage.limitCents > MAX_CENTS))) throw new TypeError('Invalid Cursor usage.');
+            || (usage.limitCents !== undefined && (!Number.isSafeInteger(usage.limitCents) || usage.limitCents <= 0 || usage.limitCents > MAX_CENTS))
+            || (usage.recentDays !== undefined && (!Array.isArray(usage.recentDays) || usage.recentDays.length > 7
+              || usage.recentDays.some(day => !day || typeof day !== 'object' || Array.isArray(day) || !Number.isSafeInteger(day.day) || day.day <= 0
+                || !Number.isSafeInteger(day.spendCents) || day.spendCents < 0 || day.spendCents > MAX_CENTS)))) throw new TypeError('Invalid Cursor usage.');
         status.usage = { spentCents: usage.spentCents, start: usage.start, end: usage.end,
-          ...(usage.limitCents !== undefined ? { limitCents: usage.limitCents } : {}) };
+          ...(usage.limitCents !== undefined ? { limitCents: usage.limitCents } : {}),
+          ...(usage.recentDays !== undefined ? { recentDays: usage.recentDays.map(day => ({ day: day.day, spendCents: day.spendCents })) } : {}) };
       }
       if (value.usageUnavailable !== undefined) {
         if (typeof value.usageUnavailable !== 'boolean') throw new TypeError('Invalid Cursor usage status.');
@@ -104,6 +108,7 @@ window.__ModuleLoader__.load({
         cursorReasoning: 'Choose it under Effort in the DSH model picker',
         spent: 'Spent', spentTitle: 'Dollars charged in the current billing cycle', noUsage: 'No usage this cycle',
         resets: 'Resets', usageUnavailable: 'Usage could not be loaded. Try Refresh.', defaultEffort: 'Default effort',
+        recentTitle: 'Last 7 days', today: 'Today',
         imageBadge: 'Images', imageInput: 'Input', imageInputSupported: 'Text + images',
         imageInputTitle: 'This model accepts image attachments',
       },
@@ -122,6 +127,7 @@ window.__ModuleLoader__.load({
         cursorReasoning: '可在 DSH 模型选择器的“推理强度”中选择',
         spent: 'Spent', spentTitle: '当前计费周期扣除的美元', noUsage: '本周期无用量',
         resets: '重置时间', usageUnavailable: '暂时无法读取用量，请刷新重试。', defaultEffort: '默认推理强度',
+        recentTitle: '近 7 天消费', today: '今天',
         imageBadge: '图片', imageInput: '输入', imageInputSupported: '文本 + 图片',
         imageInputTitle: '该模型支持图片附件',
       },
@@ -138,10 +144,22 @@ window.__ModuleLoader__.load({
 .cp-status[data-tone]{color:color-mix(in srgb,var(--cp-tone) 70%,var(--cp-ink));background:color-mix(in srgb,var(--cp-tone) 8%,var(--cp-surface));border-color:color-mix(in srgb,var(--cp-tone) 45%,var(--cp-surface))}
 .cp-dot{width:6px;height:6px;flex:none;border-radius:50%;background:currentColor}
 .cp-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:16px 0 0}
-.cp-fact{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--cp-border);border-radius:var(--dsw-radius-md,12px);background:var(--cp-surface)}
+.cp-fact{position:relative;min-width:0;margin:0;padding:10px 12px;border:1px solid var(--cp-border);border-radius:var(--dsw-radius-md,12px);background:var(--cp-surface)}
 .cp-fact dt{margin:0;color:var(--cp-muted);font-size:12px;line-height:18px}
 .cp-fact dd{margin:2px 0 0;color:var(--cp-ink);font-size:14px;line-height:20px;font-weight:500;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .cp-note{margin:8px 0 0;color:var(--cp-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.cp-fact[data-pop]{cursor:default;transition:background-color 125ms ease,border-color 125ms ease}
+.cp-fact[data-pop]:focus-visible{outline:2px solid var(--cp-focus);outline-offset:2px}
+.cp-pop{position:absolute;z-index:20;top:100%;left:-1px;width:calc(100% + 2px);padding-top:6px;opacity:0;visibility:hidden;transform:translateY(-4px);transition:opacity 125ms ease-out,transform 125ms ease-out,visibility 125ms;pointer-events:none}
+.cp-pop-in{max-height:min(320px,60vh);overflow-y:auto;padding:10px 12px;border:1px solid var(--cp-border);border-radius:var(--dsw-radius-md,12px);background:var(--dsw-specific-menu,var(--cp-surface));box-shadow:var(--dsh-elevation-prominent,0 8px 24px rgba(0,0,0,.12));color:var(--cp-secondary);font-size:12px;line-height:18px}
+.cp-pop-head{display:flex;align-items:baseline;justify-content:space-between;gap:16px;margin:0;color:var(--cp-ink);font-weight:600}
+.cp-pop-reset{margin:2px 0 0;color:var(--cp-muted)}
+.cp-pop-rows{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 16px;margin:8px 0 0}
+.cp-pop-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cp-pop-today{color:var(--cp-muted)}
+.cp-pop-value{color:var(--cp-ink);font-variant-numeric:tabular-nums;white-space:nowrap}
+@media (hover:hover){.cp-fact[data-pop]:hover{background:var(--cp-hover);border-color:color-mix(in srgb,var(--cp-ink) 38%,var(--cp-surface))}.cp-fact[data-pop]:hover .cp-pop{opacity:1;visibility:visible;transform:none;pointer-events:auto}}
+.cp-fact[data-pop]:focus-within .cp-pop{opacity:1;visibility:visible;transform:none;pointer-events:auto}
 .cp-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:16px}
 .cp-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:32px;padding:5px 11px;border:1px solid var(--cp-border);border-radius:8px;background:var(--cp-surface);color:var(--cp-ink);font:500 13px/20px var(--dsw-font-family,system-ui,sans-serif);text-decoration:none;cursor:pointer}
 .cp-btn:hover:not(:disabled){background:var(--cp-hover)}
@@ -180,7 +198,7 @@ window.__ModuleLoader__.load({
 .cp-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 @container (max-width:480px){.cp-facts,.cp-skeleton{grid-template-columns:minmax(0,1fr)}.cp-columns,.cp-model-summary{grid-template-columns:minmax(0,1fr) 52px 72px 10px;gap:6px}.cp-model-summary{padding:10px 8px}.cp-model-number{font-size:11px}.cp-model-details{grid-template-columns:92px minmax(0,1fr)}.cp-title{font-size:15px}}
 @keyframes cp-spin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){.cp [data-spin="true"] svg{animation:none}}
+@media (prefers-reduced-motion:reduce){.cp [data-spin="true"] svg{animation:none}.cp-pop,.cp-fact[data-pop]{transition:none}}
 `;
     const ICONS = {
       alert: ['M12 4l9 16H3z', 'M12 10v4', 'M12 17v.01'],
@@ -213,6 +231,17 @@ window.__ModuleLoader__.load({
     function formatSpent(usage) {
       const total = usage.limitCents ? ` / ${formatMoney(usage.limitCents)} (${Math.round(usage.spentCents / usage.limitCents * 100)}%)` : '';
       return `${formatMoney(usage.spentCents)}${total}`;
+    }
+    function spendBreakdown({ usage, t, formatDate }) {
+      const days = usage.recentDays;
+      return h(React.Fragment, null,
+        h('div', { className: 'cp-pop-head' }, h('span', null, t('recentTitle')),
+          h('span', { className: 'cp-pop-value' }, formatMoney(days.reduce((sum, day) => sum + day.spendCents, 0)))),
+        h('p', { className: 'cp-pop-reset' }, `${t('resets')} ${formatDate(usage.end, { month: 'short', day: 'numeric' })}`),
+        h('div', { className: 'cp-pop-rows' }, days.map((day, index) => h(React.Fragment, { key: day.day },
+          h('span', { className: 'cp-pop-name' }, formatDate(day.day, { month: 'short', day: 'numeric', timeZone: 'UTC' }),
+            index === 0 ? h('span', { className: 'cp-pop-today' }, ` (${t('today')})`) : null),
+          h('span', { className: 'cp-pop-value' }, formatMoney(day.spendCents))))));
     }
     function combineUsageMetrics(standard, extraMetrics) {
       const buckets = {
@@ -279,6 +308,7 @@ window.__ModuleLoader__.load({
       const mounted = React.useRef(false);
       const current = React.useRef();
       const ownedAttempt = React.useRef();
+      const popId = React.useId();
       const call = React.useCallback(async (action, payload = {}) => {
         const result = action === 'cancel' ? await remote.cancel(payload.attemptId) : await remote[action]();
         if (!result.ok) {
@@ -336,7 +366,9 @@ window.__ModuleLoader__.load({
       const statusLabel = !status ? t(error ? 'unavailableShort' : 'loading') : pending ? t('pending') : configured ? t('connected') : t('disconnected');
       const facts = [
         ...(configured && status?.email ? [{ key: 'account', label: t('account'), value: status.email }] : []),
-        ...(configured && !pending && status?.usage ? [{ key: 'spent', label: t('spent'), value: formatSpent(status.usage), title: `${t('resets')} ${formatDate(status.usage.end, { month: 'short', day: 'numeric' })}` }] : []),
+        ...(configured && !pending && status?.usage ? [{ key: 'spent', label: t('spent'), value: formatSpent(status.usage),
+          pop: status.usage.recentDays?.length ? spendBreakdown({ usage: status.usage, t, formatDate }) : undefined,
+          title: `${t('resets')} ${formatDate(status.usage.end, { month: 'short', day: 'numeric' })}` }] : []),
       ];
       return h('section', { className: 'cp', 'aria-label': t('title'), 'aria-busy': busy || (!status && !error) },
         h('style', null, css),
@@ -345,8 +377,10 @@ window.__ModuleLoader__.load({
           h('h2', { className: 'cp-title' }, t('title')),
           h('span', { className: 'cp-status', 'data-tone': tone, role: 'status', 'aria-live': 'polite' },
             pending ? h('span', { 'data-spin': 'true' }, icon('spinner', 13)) : h('span', { className: 'cp-dot', 'aria-hidden': 'true' }), statusLabel)),
-        facts.length ? h('dl', { className: 'cp-facts' }, facts.map(fact => h('div', { className: 'cp-fact', key: fact.key, title: fact.title },
-          h('dt', null, fact.label), h('dd', null, fact.value)))) : null,
+        facts.length ? h('dl', { className: 'cp-facts' }, facts.map(fact => h('div', { className: 'cp-fact', key: fact.key, 'data-pop': fact.pop ? '' : undefined,
+          tabIndex: fact.pop ? 0 : undefined, 'aria-describedby': fact.pop ? popId : undefined, title: fact.pop ? undefined : fact.title },
+          h('dt', null, fact.label), h('dd', null, fact.value,
+            fact.pop ? h('div', { className: 'cp-pop', role: 'tooltip', id: popId }, h('div', { className: 'cp-pop-in' }, fact.pop)) : null)))) : null,
         configured && !pending && status?.usageUnavailable ? h('p', { className: 'cp-note', role: 'status' }, t('usageUnavailable')) : null,
         !status && !error ? h('div', { className: 'cp-skeleton', role: 'status', 'aria-live': 'polite' }, h('span', { className: 'cp-sr' }, t('loading')), h('span', null), h('span', null)) : null,
         message ? h('div', { className: 'cp-msg', 'data-tone': message.tone, role: message.role || 'status', 'aria-live': 'polite' },

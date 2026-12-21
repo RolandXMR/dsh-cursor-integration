@@ -47,9 +47,13 @@ function parseUiStatus(value) {
     const usage = value.usage;
     if (!usage || typeof usage !== 'object' || Array.isArray(usage) || !Number.isSafeInteger(usage.spentCents) || usage.spentCents < 0 || usage.spentCents > MAX_CENTS
         || !Number.isSafeInteger(usage.start) || !Number.isSafeInteger(usage.end) || usage.start <= 0 || usage.end <= usage.start
-        || (usage.limitCents !== undefined && (!Number.isSafeInteger(usage.limitCents) || usage.limitCents <= 0 || usage.limitCents > MAX_CENTS))) throw new TypeError('Invalid Cursor usage.');
+        || (usage.limitCents !== undefined && (!Number.isSafeInteger(usage.limitCents) || usage.limitCents <= 0 || usage.limitCents > MAX_CENTS))
+        || (usage.recentDays !== undefined && (!Array.isArray(usage.recentDays) || usage.recentDays.length > 7
+          || usage.recentDays.some(day => !day || typeof day !== 'object' || Array.isArray(day) || !Number.isSafeInteger(day.day) || day.day <= 0
+            || !Number.isSafeInteger(day.spendCents) || day.spendCents < 0 || day.spendCents > MAX_CENTS)))) throw new TypeError('Invalid Cursor usage.');
     status.usage = { spentCents: usage.spentCents, start: usage.start, end: usage.end,
-      ...(usage.limitCents !== undefined ? { limitCents: usage.limitCents } : {}) };
+      ...(usage.limitCents !== undefined ? { limitCents: usage.limitCents } : {}),
+      ...(usage.recentDays !== undefined ? { recentDays: usage.recentDays.map(day => ({ day: day.day, spendCents: day.spendCents })) } : {}) };
   }
   if (value.usageUnavailable !== undefined) {
     if (typeof value.usageUnavailable !== 'boolean') throw new TypeError('Invalid Cursor usage status.');

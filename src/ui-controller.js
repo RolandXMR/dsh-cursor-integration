@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { PROVIDER, failure } from './options.js';
 import { REAUTH_RECORD, matchesGrant } from './auth.js';
-import { projectUsage } from './usage.js';
+import { projectUsage, recentSpend } from './usage.js';
 
 function projectModels(catalog, usage) {
   return catalog.slice(0, 256).map(model => {
@@ -19,7 +19,7 @@ function projectModels(catalog, usage) {
 }
 
 /** User-only account controls over the registered DSH authorization flow. Token values never leave Host. */
-export function createUiController({ authorization, credentials, key, adapter, onCatalog = () => {} }) {
+export function createUiController({ authorization, credentials, key, adapter, onCatalog = () => {}, now = Date.now }) {
   let attempt;
   let disposed = false;
   const status = async () => {
@@ -53,7 +53,7 @@ export function createUiController({ authorization, credentials, key, adapter, o
       ...(attempt?.error ?? catalogError ? { error: attempt?.error ?? catalogError } : {}),
       ...(email ? { email } : {}), models, modelCount: models.length,
       ...(usage ? { usage: { spentCents: usage.spentCents, start: usage.start, end: usage.end,
-        ...(usage.limitCents ? { limitCents: usage.limitCents } : {}) } } : active ? { usageUnavailable: true } : {}) };
+        ...(usage.limitCents ? { limitCents: usage.limitCents } : {}), recentDays: recentSpend(report, now()) } } : active ? { usageUnavailable: true } : {}) };
   };
   return {
     async call(endpoint, payload = {}) {
