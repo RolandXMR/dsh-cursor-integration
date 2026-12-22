@@ -87,10 +87,23 @@ export function classifyEndStream(payload) {
   return failure(message, code, { connectCode: error.code, cursorError: named, ...(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL'].includes(code) ? { reauth: true } : {}) });
 }
 
-function classifyHttpStatus(status) {
+/** `Retry-After` in milliseconds, so DSH's retry waits exactly as long as Cursor asked. */
+function retryAfterMs(headers) {
+  const raw = headers?.['retry-after'];
+  if (raw === undefined) return undefined;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(Math.round(seconds * 1000), 600_000);
+  const at = Date.parse(String(raw));
+  return Number.isFinite(at) ? Math.min(Math.max(0, at - Date.now()), 600_000) : undefined;
+}
+
+function classifyHttpStatus(status, headers) {
   if (status === 401) return failure('Cursor rejected the sign-in. Sign in again in Settings → Cursor.', 'INVALID_CREDENTIAL', { status, reauth: true });
   if (status === 403) return failure('Cursor denied access to this request (HTTP 403). Check your subscription.', 'AUTH', { status });
-  if (status === 429) return failure('Cursor rate-limited this request (HTTP 429).', 'RATE_LIMIT', { status });
+  if (status === 429) {
+    const after = retryAfterMs(headers);
+    return failure('Cursor rate-limited this request (HTTP 429).', 'RATE_LIMIT', { status, ...(after === undefined ? {} : { providerRetryAfterMs: after }) });
+  }
   if (status === 404) return failure('Cursor does not recognise this request (HTTP 404).', 'UNKNOWN_MODEL', { status });
   if (status >= 500) return failure(`Cursor service error (HTTP ${status}).`, 'SERVER', { status });
   return failure(`Cursor request failed (HTTP ${status}).`, `HTTP_${status}`, { status });
@@ -122,7 +135,7 @@ export class AgentRun {
     });
     this.#request.on('response', headers => {
       const status = Number(headers[':status'] ?? 0);
-      if (status !== 200) this.#end(classifyHttpStatus(status));
+      if (status !== 200) this.#end(classifyHttpStatus(status, headers));
     });
     this.#request.on('data', chunk => {
       if (this.#settled) return;

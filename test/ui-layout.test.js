@@ -84,6 +84,12 @@ test('combined usage merges standard tokenUsage with withheld Cursor totals', ()
   assert.equal(unknown.totalTokens, 105);
   assert.equal(unknown.cacheHit, null);
   assert.equal(helpers.combineUsageMetrics(standard, []).totalTokens, 470);
+  const unknownSingleRequest = helpers.combineUsageMetrics(
+    { uncachedInputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    [{ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, knownCacheInput: 0, unknownCacheInput: 100 }],
+  );
+  assert.equal(unknownSingleRequest.totalTokens, 120);
+  assert.equal(unknownSingleRequest.cacheHit, null);
 });
 
 test('usage metrics replace the standard usage pill instead of adding a separate line', () => {

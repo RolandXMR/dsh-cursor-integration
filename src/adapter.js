@@ -4,7 +4,7 @@ import { discoverModels, effortName, resolveRoute } from './models.js';
 import { buildRunRequest, cappedRequest, mcpResultFromToolMessage, validateContent } from './request.js';
 import { CursorRun } from './session.js';
 import { fetchUsage } from './usage.js';
-import { metricsReplayState } from './response-metrics.js';
+import { metricsReplayState, splitContextUsage } from './response-metrics.js';
 import { imageRequestTarget as computeImageRequestTarget, resolveMessageImages } from './images.js';
 
 function canonical(value) {
@@ -25,7 +25,7 @@ function finishFor(error, signal) {
   const aborted = signal?.aborted || error?.code === 'ABORTED';
   const code = aborted ? 'ABORTED' : error?.code ?? 'TRANSPORT';
   const message = (aborted ? SAFE_MESSAGES.ABORTED : error?.message) || SAFE_MESSAGES[code] || 'Cursor request failed.';
-  return { type: 'finish', reason: { kind: aborted ? 'aborted' : 'error', failure: { code, message, ...(error?.status ? { status: error.status } : {}), ...(Number.isSafeInteger(error?.offloadImages) && error.offloadImages > 0 ? { offloadImages: error.offloadImages } : {}) } } };
+  return { type: 'finish', reason: { kind: aborted ? 'aborted' : 'error', failure: { code, message, ...(error?.status ? { status: error.status } : {}), ...(Number.isSafeInteger(error?.providerRetryAfterMs) && error.providerRetryAfterMs >= 0 ? { providerRetryAfterMs: error.providerRetryAfterMs } : {}), ...(Number.isSafeInteger(error?.offloadImages) && error.offloadImages > 0 ? { offloadImages: error.offloadImages } : {}) } } };
 }
 
 /** Injectable base class and dependencies keep the adapter testable without loading DSH. */
@@ -174,6 +174,8 @@ export function createAdapterClass(Base) {
       if (key) this.busy.add(key);
       const epoch = this.epoch;
       let run; let resumed = false; let parkedAgain = false; let index = 0; let open; let sawOutput = false; let outputBytes = 0;
+      // Declared outside the try so a failed run can still report the usage it measured.
+      let usage; let usageYielded = false;
       const close = () => { if (!open) return undefined; const block = open; open = undefined; return { type: 'block-end', index: block.index, block: block.kind === 'text' ? { type: 'text', text: block.text } : { type: 'reasoning', text: block.text } }; };
       const abort = () => run?.close(failure('Cursor request cancelled.', 'ABORTED'));
       try {
@@ -205,7 +207,6 @@ export function createAdapterClass(Base) {
         }
         this.active.add(run);
         if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
-        let usage;
         for (;;) {
           let event;
           try { event = await run.queue.next(); }
@@ -226,9 +227,20 @@ export function createAdapterClass(Base) {
                   throw failure(`Cursor ${call} produced ${used} output tokens, over the requested cap of ${options.maxTokens}; the ${output} was discarded, not truncated.`, 'UNSUPPORTED_OPTION');
                 }
               }
-              const singleRequest = !resumed && (run.completedSteps?.size ?? 0) <= 1;
-              if (usage && singleRequest) yield { type: 'usage', usage };
-              const replayState = !options.purpose && !singleRequest ? metricsReplayState(usage) : undefined;
+              const singleRequest = !resumed && run.steps.size <= 1;
+              let dshUsage;
+              let withheldUsage = usage;
+              if (!options.purpose && !singleRequest && usage && run.context) {
+                const split = splitContextUsage(usage, run.context);
+                if (split) { dshUsage = split.sample; withheldUsage = split.withheld; }
+              }
+              if (usage && singleRequest && !usageYielded) yield { type: 'usage', usage };
+              else if (dshUsage && !usageYielded) yield { type: 'usage', usage: dshUsage };
+              const unknownCacheInput = singleRequest && usage && usage.cacheReadTokens === undefined
+                ? usage.inputTokens + (usage.cacheWriteTokens ?? 0) : 0;
+              const replayState = !options.purpose
+                ? metricsReplayState(singleRequest ? undefined : withheldUsage, run.context, unknownCacheInput)
+                : undefined;
               yield { type: 'finish', reason: { kind: 'stop' }, ...(replayState ? { replayState } : {}) };
               return;
             }
@@ -246,6 +258,13 @@ export function createAdapterClass(Base) {
             if (open?.kind === 'reasoning') { const end = close(); if (end) yield end; }
           } else if (event.type === 'usage') {
             usage = event.usage;
+            // A single-request turn can report usage before a later transport failure;
+            // yielding it now keeps that paid usage in the durable attempt stream.
+            if (!usageYielded && !resumed && run.steps.size <= 1) {
+              const end = close(); if (end) yield end;
+              yield { type: 'usage', usage };
+              usageYielded = true;
+            }
           } else if (event.type === 'tool-calls') {
             const end = close(); if (end) yield end;
             if (run.closed) throw run.closeError;
@@ -271,13 +290,31 @@ export function createAdapterClass(Base) {
           }
         }
       } catch (error) {
-        // A late limit can follow paid work or a tool handoff. Keep it out of the
-        // provider retry policy, which is safe only before a fresh run makes progress.
-        if (error?.code === 'RATE_LIMIT' && (sawOutput || resumed || (run?.completedSteps?.size ?? 0) > 0)) {
-          error = failure('Cursor rate-limited a run that had already made progress; it was not automatically retried.', 'RATE_LIMIT_AFTER_PROGRESS');
-        }
+        // The provider retry policy owns this decision. A Cursor rate limit keeps its `RATE_LIMIT`
+        // code so DSH can retry it: a retry replays this step from the session log with a fresh
+        // run, so the failed attempt's partial output is discarded either way while the work
+        // already completed stays in the log. Rewriting the code here made every mid-run limit
+        // (the normal shape of a multi-step turn) a turn that could never be retried.
         if (!parkedAgain) run?.close(error);
         if (error?.reauth) run?.onReauth?.();
+        // A run can fail after Cursor reported its turn (transport close, server error, user abort).
+        // DSH settles an errored request as `assistant/attempt`, which carries neither `usage` nor
+        // `source`, so these frames are the only durable copy of what the failed turn paid. A
+        // single-request turn already forwarded its counters; a multi-step turn can only expose a
+        // checkpoint-sized sample as one request, so its aggregate is withheld for the pill instead
+        // of being dropped. Without a checkpoint the aggregate still adds up, just as it does for a
+        // finished multi-step turn.
+        if (!options.purpose && usage) {
+          const multi = resumed || (run?.steps?.size ?? 0) > 1;
+          const split = multi ? splitContextUsage(usage, run.context) : undefined;
+          const unknownCacheInput = !multi && usage.cacheReadTokens === undefined
+            ? usage.inputTokens + (usage.cacheWriteTokens ?? 0) : 0;
+          const replayState = metricsReplayState(multi ? (split?.withheld ?? usage) : undefined, run.context, unknownCacheInput);
+          // A whole-turn total must never become one request's prompt sample.
+          if (!usageYielded && (!multi || split)) yield { type: 'usage', usage: split?.sample ?? usage };
+          yield { ...finishFor(error, signal), ...(replayState ? { replayState } : {}) };
+          return;
+        }
         yield finishFor(error, signal);
       } finally {
         // Also covers a consumer that stops iterating early (iterator.return()) without aborting.

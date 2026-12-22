@@ -259,14 +259,15 @@ window.__ModuleLoader__.load({
         buckets.cacheReadTokens += cacheRead;
         buckets.cacheWriteTokens += cacheWrite;
         buckets.outputTokens += stats.output ?? 0;
-        knownCacheInput += stats.knownCacheInput ?? 0;
+        knownCacheInput += (stats.knownCacheInput ?? 0) - (stats.unknownCacheInput ?? 0);
         if (stats.context) context = stats.context;
       }
       const billedInput = buckets.uncachedInputTokens + buckets.cacheReadTokens + buckets.cacheWriteTokens;
       const totalTokens = billedInput + buckets.outputTokens;
+      const known = Math.max(0, knownCacheInput);
       return {
-        ...buckets, billedInput, totalTokens, knownCacheInput,
-        cacheHit: billedInput > 0 && knownCacheInput === billedInput ? buckets.cacheReadTokens / billedInput : null,
+        ...buckets, billedInput, totalTokens, knownCacheInput: known,
+        cacheHit: billedInput > 0 && known === billedInput ? buckets.cacheReadTokens / billedInput : null,
         context,
       };
     }

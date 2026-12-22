@@ -94,6 +94,7 @@ export class CursorRun {
     this.schemas = built.schemas ?? new Map();
     this.queue = new EventQueue(undefined, { pause: () => this.run?.pause(), resume: () => this.run?.resume() });
     this.held = new Map(); this.listed = undefined; this.served = 0; this.answered = 0;
+    this.steps = new Set(); this.context = undefined;
     this.handedOff = []; this.backlog = undefined;
     this.closed = false; this.onClosed = undefined;
     this.run = new AgentRun(options, access, {
@@ -150,6 +151,7 @@ export class CursorRun {
       case 'interactionUpdate': this.#onInteraction(value); break;
       case 'kvServerMessage': this.#onKv(value); break;
       case 'execServerMessage': this.#onExec(value); break;
+      case 'conversationCheckpointUpdate': this.#onCheckpoint(value); break;
       case 'execServerControlMessage':
         if (value.message.case === 'abort') {
           for (const [id, held] of this.held) if (held.execMsg.id === value.message.value.id) this.held.delete(id);
@@ -157,8 +159,18 @@ export class CursorRun {
         }
         break;
       case 'interactionQuery': this.#onQuery(value); break;
-      default: break; // Checkpoints are not reused: DSH's log is the history source of truth.
+      default: break; // Every other frame is informative only; nothing else is trusted as state.
     }
+  }
+
+  // Checkpoints keep a token sample only; history is never reused from them (DSH's log is the
+  // source of truth), and the pill reads this through `cursorResponseMetrics`.
+  #onCheckpoint(state) {
+    const used = state?.tokenDetails?.usedTokens;
+    const size = state?.tokenDetails?.maxTokens;
+    if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(size) || size <= 0) return;
+    if (this.context?.used === used && this.context.size === size) return;
+    this.context = { used, size };
   }
 
   #onInteraction(update) {
@@ -172,10 +184,12 @@ export class CursorRun {
       case 'toolCallStarted':
         if (value.toolCall?.tool?.case !== 'mcpToolCall') { this.served++; this.#maybeHandOff(); }
         break;
+      case 'stepStarted':
+        this.steps.add(value.stepId);
+        break;
       case 'stepCompleted':
         this.stepCompletedLatest = true;
-        this.completedSteps ??= new Set();
-        this.completedSteps.add(value.stepId);
+        this.steps.add(value.stepId);
         break;
       case 'turnEnded': {
         this.turnEnded = true;

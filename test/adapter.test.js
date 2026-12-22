@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createAdapterClass } from '../src/adapter.js';
-import { metricsProjection } from '../src/response-metrics.js';
+import { metricsProjection, splitContextUsage } from '../src/response-metrics.js';
 import { CursorRun } from '../src/session.js';
 import { decodeJsonValue } from '../src/vendor/protobuf.js';
 import { collect, create, fakeCursor, options, proto, tick } from './helpers.js';
@@ -62,10 +62,82 @@ test('withheld Cursor metrics preserve cache-write buckets and reject inconsiste
   } } } });
   const state = metricsProjection.apply(metricsProjection.init(), event({ input: 100, output: 5, cacheRead: 40, cacheWrite: 10 }));
   assert.deepEqual(metricsProjection.wire.viewSchema.parse(state), {
-    input: 100, output: 5, cacheRead: 40, cacheWrite: 10, knownCacheInput: 100,
+    input: 100, output: 5, cacheRead: 40, cacheWrite: 10, knownCacheInput: 100, unknownCacheInput: 0, context: null,
   });
   assert.equal(metricsProjection.apply(state, event({ input: 100, output: 5, cacheRead: 40, cacheWrite: 10 }, 'other')), state);
   assert.equal(metricsProjection.apply(state, event({ input: 100, output: 5, cacheRead: 40, cacheWrite: 70 })), state);
+});
+
+test('cursor response metrics track native context, unknown cache input and clear stale context', () => {
+  const message = (sample, provider = 'cursor') => ({ type: 'assistant/message', data: {
+    message: { source: { provider, ...(sample ? { replayState: { response: { cursorResponseMetrics: sample } } } : {}) } },
+  } });
+  let state = metricsProjection.apply(metricsProjection.init(), message({
+    turn: { input: 100, output: 5, cacheRead: 40, cacheWrite: 10 },
+    unknownCacheInput: 30, context: { used: 500, size: 1000 },
+  }));
+  assert.deepEqual(metricsProjection.wire.viewSchema.parse(state), {
+    input: 100, output: 5, cacheRead: 40, cacheWrite: 10, knownCacheInput: 100,
+    unknownCacheInput: 30, context: { used: 500, size: 1000 },
+  });
+  assert.equal(metricsProjection.apply(state, { type: 'compaction/end', data: {} }).context, null);
+  assert.equal(metricsProjection.apply(state, { type: 'model/selection', data: {} }).context, null);
+  assert.equal(metricsProjection.apply(state, { type: 'request/context', data: { provider: 'trae-cn-enterprise' } }).context, null);
+  assert.equal(metricsProjection.apply(state, message({ input: 10, output: 1, cacheRead: 0, cacheWrite: 0 }, 'other')).context, null);
+  assert.equal(metricsProjection.apply(state, message(undefined)).input, 100, 'context-only replay state keeps totals');
+});
+test('a settled attempt keeps the spend DSH cannot record on the attempt itself', () => {
+  const attempt = stream => ({ type: 'assistant/attempt', data: { turn: 1, step: 2, stream } });
+  const chunk = value => ({ type: 'chunk', time: 1, chunk: value });
+  const cursorFinish = sample => chunk({ type: 'finish', reason: { kind: 'error', failure: { code: 'SERVER', message: 'x' } },
+    replayState: { response: { cursorResponseMetrics: sample } } });
+  const state = metricsProjection.apply(metricsProjection.init(), attempt([
+    chunk({ type: 'usage', usage: { inputTokens: 18, cacheReadTokens: 118, cacheWriteTokens: 0, outputTokens: 0 } }),
+    cursorFinish({ turn: { input: 648, output: 40, cacheRead: 559, cacheWrite: 0 }, context: { used: 136, size: 1000 } }),
+  ]));
+  assert.deepEqual(metricsProjection.wire.viewSchema.parse(state), {
+    input: 784, output: 40, cacheRead: 677, cacheWrite: 0, knownCacheInput: 784, unknownCacheInput: 0,
+    context: { used: 136, size: 1000 },
+  });
+  // A missing cache counter on either half keeps the split unknown instead of claiming zero hits.
+  const cacheless = metricsProjection.apply(metricsProjection.init(), attempt([
+    chunk({ type: 'usage', usage: { inputTokens: 10, outputTokens: 0 } }),
+    cursorFinish({ turn: { input: 5, output: 0, cacheRead: null, cacheWrite: 0 } }),
+  ]));
+  assert.deepEqual(metricsProjection.wire.viewSchema.parse(cacheless), {
+    input: 15, output: 0, cacheRead: 0, cacheWrite: 0, knownCacheInput: 0, unknownCacheInput: 0, context: null,
+  });
+  // Another provider's attempt carries no cursor metrics; an empty one has nothing to add either.
+  assert.equal(metricsProjection.apply(state, attempt([chunk({ type: 'finish', reason: { kind: 'error', failure: { code: 'X', message: 'y' } } })])), state);
+  assert.equal(metricsProjection.apply(state, attempt([])), state);
+});
+test('an interrupted Cursor message keeps the withheld half of its turn', () => {
+  const state = metricsProjection.apply(metricsProjection.init(), { type: 'assistant/message', data: {
+    interrupted: true,
+    message: { source: { provider: 'cursor', replayState: { response: { cursorResponseMetrics: {
+      turn: { input: 900, output: 12, cacheRead: 0, cacheWrite: 0 }, context: { used: 100, size: 1000 },
+    } } } } },
+  } });
+  assert.deepEqual(metricsProjection.wire.viewSchema.parse(state), {
+    input: 900, output: 12, cacheRead: 0, cacheWrite: 0, knownCacheInput: 900, unknownCacheInput: 0,
+    context: { used: 100, size: 1000 },
+  });
+});
+
+test('context usage split preserves prompt buckets and the turn total', () => {
+  const usage = { inputTokens: 300, outputTokens: 20, cacheReadTokens: 200, cacheWriteTokens: 0 };
+  const split = splitContextUsage(usage, { used: 250, size: 1000 });
+  assert.deepEqual(split, {
+    sample: { inputTokens: 150, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 0 },
+    withheld: { inputTokens: 150, outputTokens: 20, cacheReadTokens: 100, cacheWriteTokens: 0 },
+  });
+  assert.equal(splitContextUsage(usage, { used: 501, size: 1000 }), undefined);
+  // Without Cursor's cache counter the sample claims uncached input alone; the sum stays exact.
+  assert.deepEqual(splitContextUsage({ inputTokens: 300, outputTokens: 20 }, { used: 250, size: 1000 }), {
+    sample: { inputTokens: 250, outputTokens: 0 },
+    withheld: { inputTokens: 50, outputTokens: 20, cacheWriteTokens: 0 },
+  });
+  assert.equal(splitContextUsage({ inputTokens: 300, outputTokens: 20 }, { used: 301, size: 1000 }), undefined);
 });
 
 test('answers requestContext with DSH tools and system rules; serves blobs from the request', async () => {
@@ -517,8 +589,13 @@ test('the provider retry policy only retries rate limits', async () => {
   const fallback = retryPolicy(undefined);
   assert.deepEqual([...fallback.retryableCodes], ['RATE_LIMIT']);
   assert.equal(fallback.maxRetries, 2);
+  assert.deepEqual(fallback.backoff, { initialDelayMs: 15_000, maxDelayMs: 60_000, jitterRatio: 0.2 });
   let seen; retryPolicy((config, path) => { seen = { config, path }; return config; });
-  assert.deepEqual(seen.config, { mode: 'normal', maxRetries: 2, retryableCodes: ['RATE_LIMIT'] });
+  // DSH rejects unknown top-level keys: the delays live under `backoff`.
+  assert.deepEqual(seen.config, {
+    mode: 'normal', maxRetries: 2, retryableCodes: ['RATE_LIMIT'],
+    backoff: { initialDelayMs: 15_000, maxDelayMs: 60_000, jitterRatio: 0.2 },
+  });
   const { adapter } = setup({ retryPolicy: fallback });
   assert.equal(adapter.providerRetryPolicy('cursor'), fallback);
 });
@@ -731,6 +808,157 @@ test('internally multi-step Cursor turns omit cumulative usage even without a DS
   assert.deepEqual(chunks.at(-1).replayState.response.cursorResponseMetrics.turn, { input: 891445, output: 37493, cacheRead: null, cacheWrite: 0 });
 });
 
+test('stepStarted frames also keep cumulative Cursor usage out of the single-request slot', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.interaction('stepStarted', create(proto.StepStartedUpdateSchema, { stepId: 1n }));
+  server.interaction('stepStarted', create(proto.StepStartedUpdateSchema, { stepId: 2n }));
+  server.text('Done'); server.turnEnded(500n, 20n); server.endOk();
+  const chunks = await done;
+  assert.equal(chunks.some(chunk => chunk.type === 'usage'), false);
+  assert.deepEqual(chunks.at(-1).replayState.response.cursorResponseMetrics.turn, { input: 500, output: 20, cacheRead: null, cacheWrite: 0 });
+});
+
+test('Cursor checkpoint token details expose native context without double-counting usage', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.checkpoint(321000, 1000000);
+  server.text('ok');
+  server.interaction('turnEnded', create(proto.TurnEndedUpdateSchema, {
+    inputTokens: 12n, outputTokens: 3n, cacheReadTokens: 0n, cacheWriteTokens: 0n,
+  }));
+  server.endOk();
+  const chunks = await done;
+  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage').usage, { inputTokens: 12, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0 });
+  assert.deepEqual(chunks.at(-1).replayState.response.cursorResponseMetrics, { context: { used: 321000, size: 1000000 } });
+});
+
+test('multi-step Cursor turns record withheld usage and checkpoint context together', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.checkpoint(321000, 1000000);
+  server.interaction('stepStarted', create(proto.StepStartedUpdateSchema, { stepId: 1n }));
+  server.interaction('stepCompleted', create(proto.StepCompletedUpdateSchema, { stepId: 1n }));
+  server.interaction('stepStarted', create(proto.StepStartedUpdateSchema, { stepId: 2n }));
+  server.interaction('stepCompleted', create(proto.StepCompletedUpdateSchema, { stepId: 2n }));
+  server.text('Done'); server.turnEnded(500n, 20n); server.endOk();
+  const chunks = await done;
+  assert.equal(chunks.some(chunk => chunk.type === 'usage'), false);
+  assert.deepEqual(chunks.at(-1).replayState.response.cursorResponseMetrics, {
+    turn: { input: 500, output: 20, cacheRead: null, cacheWrite: 0 },
+    context: { used: 321000, size: 1000000 },
+  });
+});
+
+test('Cursor checkpoint context anchors a multi-step turn while the remainder stays withheld', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.checkpoint(250, 1000);
+  server.interaction('stepStarted', create(proto.StepStartedUpdateSchema, { stepId: 1n }));
+  server.interaction('stepCompleted', create(proto.StepCompletedUpdateSchema, { stepId: 1n }));
+  server.interaction('stepStarted', create(proto.StepStartedUpdateSchema, { stepId: 2n }));
+  server.interaction('stepCompleted', create(proto.StepCompletedUpdateSchema, { stepId: 2n }));
+  server.text('Done');
+  server.interaction('turnEnded', create(proto.TurnEndedUpdateSchema, {
+    inputTokens: 500n, outputTokens: 20n, cacheReadTokens: 200n, cacheWriteTokens: 0n,
+  }));
+  server.endOk();
+  const chunks = await done;
+  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage').usage, {
+    inputTokens: 150, outputTokens: 0, cacheReadTokens: 100, cacheWriteTokens: 0,
+  });
+  assert.deepEqual(chunks.at(-1).replayState.response.cursorResponseMetrics, {
+    turn: { input: 250, output: 20, cacheRead: 100, cacheWrite: 0 },
+    context: { used: 250, size: 1000 },
+  });
+});
+
+test('a failed multi-step run keeps the checkpoint prompt sample it already measured', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.checkpoint(250, 1000);
+  server.interaction('stepStarted', create(proto.StepStartedUpdateSchema, { stepId: 1n }));
+  server.interaction('stepStarted', create(proto.StepStartedUpdateSchema, { stepId: 2n }));
+  server.text('Partial');
+  server.interaction('turnEnded', create(proto.TurnEndedUpdateSchema, {
+    inputTokens: 500n, outputTokens: 20n, cacheReadTokens: 200n, cacheWriteTokens: 0n,
+  }));
+  server.endError({ code: 'internal', message: 'internal error' });
+  const chunks = await done;
+  const finish = chunks.at(-1);
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.code, 'SERVER');
+  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage').usage, {
+    inputTokens: 150, outputTokens: 0, cacheReadTokens: 100, cacheWriteTokens: 0,
+  });
+  assert.deepEqual(finish.replayState.response.cursorResponseMetrics, {
+    turn: { input: 250, output: 20, cacheRead: 100, cacheWrite: 0 },
+    context: { used: 250, size: 1000 },
+  });
+});
+
+test('a failed multi-step run without checkpoint context still withholds the aggregate', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.interaction('stepStarted', create(proto.StepStartedUpdateSchema, { stepId: 1n }));
+  server.interaction('stepStarted', create(proto.StepStartedUpdateSchema, { stepId: 2n }));
+  server.text('Partial'); server.turnEnded(500n, 20n);
+  server.endError({ code: 'internal', message: 'internal error' });
+  const chunks = await done;
+  assert.equal(chunks.at(-1).reason.kind, 'error');
+  assert.equal(chunks.some(chunk => chunk.type === 'usage'), false, 'a whole-turn total must not become one request prompt');
+  assert.deepEqual(chunks.at(-1).replayState.response.cursorResponseMetrics, {
+    turn: { input: 500, output: 20, cacheRead: null, cacheWrite: 0 },
+  });
+});
+
+test('single-request Cursor turns mark missing cacheReadTokens as unknown for the usage pill', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.text('ok');
+  server.interaction('turnEnded', create(proto.TurnEndedUpdateSchema, { inputTokens: 100n, outputTokens: 7n }));
+  server.endOk();
+  const chunks = await done;
+  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage').usage, { inputTokens: 100, outputTokens: 7 });
+  assert.deepEqual(chunks.at(-1).replayState.response.cursorResponseMetrics, { unknownCacheInput: 100 });
+});
+
+test('a single-request Cursor turn keeps usage when the stream errors after turnEnded', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  const server = cursor.server(cursor.runs[0]);
+  await server.waitFor(message => message.message.case === 'runRequest');
+  server.text('ok'); server.turnEnded(12n, 3n); server.endError({ code: 'internal' });
+  const chunks = await done;
+  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage').usage, { inputTokens: 12, outputTokens: 3 });
+  assert.equal(chunks.at(-1).reason.kind, 'error');
+  // The counter was already forwarded, so only the unknown-cache marker rides on the attempt.
+  assert.deepEqual(chunks.at(-1).replayState.response.cursorResponseMetrics, { unknownCacheInput: 12 });
+  assert.equal(chunks.filter(chunk => chunk.type === 'usage').length, 1);
+});
+
 test('invalid Cursor cache totals never fabricate uncached input', async () => {
   const { adapter, cursor } = setup();
   const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
@@ -761,15 +989,29 @@ test('Cursor auxiliary calls stop on disposal and reject unknown providers befor
   assert.equal(dispatched, 1); assert.equal(cursor.runs.length, 0);
 });
 
-test('a Cursor rate limit after output never enters the automatic retry policy', async () => {
+test('a mid-run Cursor rate limit stays retryable instead of becoming a dead turn', async () => {
   const { adapter, cursor } = setup();
   const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
   while (!cursor.runs.length) await tick();
   const server = cursor.server(cursor.runs[0]);
   await server.waitFor(message => message.message.case === 'runRequest');
   server.text('Partial'); server.endError({ code: 'resource_exhausted' });
-  assert.equal((await done).at(-1).reason.failure.code, 'RATE_LIMIT_AFTER_PROGRESS');
+  // The provider retry policy only retries RATE_LIMIT; a rewritten code would strand the turn.
+  assert.equal((await done).at(-1).reason.failure.code, 'RATE_LIMIT');
   assert.equal(cursor.runs.length, 1);
+});
+
+test('an HTTP 429 carries the Retry-After hint DSH waits on', async () => {
+  const { adapter, cursor } = setup();
+  const done = collect(adapter.stream({ provider: 'cursor', model: 'gpt-x', messages: [user('q')], sessionId: 's' }));
+  while (!cursor.runs.length) await tick();
+  cursor.server(cursor.runs[0]);
+  await tick();
+  cursor.runs[0].stream.emit('response', { ':status': 429, 'retry-after': '42' });
+  const finish = (await done).at(-1);
+  assert.equal(finish.reason.failure.code, 'RATE_LIMIT');
+  assert.equal(finish.reason.failure.status, 429);
+  assert.equal(finish.reason.failure.providerRetryAfterMs, 42_000);
 });
 
 test('Cursor bounds accumulated UTF-8 output across individually valid frames', async () => {

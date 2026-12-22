@@ -42,6 +42,11 @@ export function fakeCursor() {
     text(text) { this.interaction('textDelta', create(proto.TextDeltaUpdateSchema, { text })); },
     thinking(text) { this.interaction('thinkingDelta', create(proto.ThinkingDeltaUpdateSchema, { text })); },
     turnEnded(inputTokens = 10n, outputTokens = 5n) { this.interaction('turnEnded', create(proto.TurnEndedUpdateSchema, { inputTokens, outputTokens })); },
+    checkpoint(usedTokens, maxTokens) {
+      this.send({ case: 'conversationCheckpointUpdate', value: create(proto.ConversationStateStructureSchema, {
+        tokenDetails: create(proto.ConversationTokenDetailsSchema, { usedTokens, maxTokens }),
+      }) });
+    },
     exec(id, message) { this.send({ case: 'execServerMessage', value: create(proto.ExecServerMessageSchema, { id, execId: `e${id}`, message }) }); },
     mcp(id, toolCallId, name, args) {
       const encoded = Object.fromEntries(Object.entries(args).map(([key, value]) => [key, encodeJsonValue(value)]));
