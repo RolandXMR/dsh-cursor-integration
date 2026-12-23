@@ -54,6 +54,26 @@ test('MAX lanes use a TRAE-style Max suffix instead of a max mode label', () => 
   });
 });
 
+test('lane context follows the variant context parameter when model-level limits describe MAX capacity', () => {
+  const models = richCatalog({ models: [{
+    name: 'gpt-5.4', clientDisplayName: 'GPT-5.4', supportsAgent: true,
+    contextTokenLimit: 1000000, contextTokenLimitForMaxMode: 1000000, parameterDefinitions: [], variants: [
+      variant({ context: '272k', reasoning: 'none' }),
+      variant({ context: '272k', reasoning: 'medium' }, { isDefaultNonMaxConfig: true }),
+      variant({ context: '1m', reasoning: 'medium' }, { isMaxMode: true, isDefaultMaxConfig: true }),
+    ],
+  }, {
+    name: 'unparsed', clientDisplayName: 'Unparsed', supportsAgent: true,
+    contextTokenLimit: 128000, contextTokenLimitForMaxMode: 256000, parameterDefinitions: [], variants: [
+      variant({ context: 'large', reasoning: 'high' }, { isDefaultNonMaxConfig: true }),
+    ],
+  }] });
+  const byId = Object.fromEntries(models.map(model => [model.id, model]));
+  assert.equal(byId['gpt-5.4'].contextWindow, 272000);
+  assert.equal(byId['gpt-5.4-1m-max-mode'].contextWindow, 1000000);
+  assert.equal(byId['unparsed'].contextWindow, 128000, 'unparseable lane values fall back to the model-level limit');
+});
+
 test('Cursor distinguishes temporary resource limits from explicit account quota', () => {
   const trailer = error => classifyEndStream(Buffer.from(JSON.stringify({ error })));
   assert.equal(trailer({ code: 'resource_exhausted' }).code, 'RATE_LIMIT');

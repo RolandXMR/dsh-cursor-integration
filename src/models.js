@@ -47,6 +47,15 @@ function blocked(details, variant) {
   return false;
 }
 
+/** Cursor's per-variant `context` parameter selects the capacity a request actually uses (e.g. "272k", "1m"). */
+function contextParameterTokens(value) {
+  const match = /^(\d+(?:\.\d+)?)\s*([km]?)$/iu.exec(text(value));
+  if (!match) return undefined;
+  const unit = match[2].toLowerCase();
+  const tokens = Math.round(Number(match[1]) * (unit === 'k' ? 1_000 : unit === 'm' ? 1_000_000 : 1));
+  return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : undefined;
+}
+
 const effortRank = id => { const index = EFFORT_ORDER.indexOf(id); return index < 0 ? EFFORT_ORDER.length : index; };
 
 /**
@@ -119,7 +128,10 @@ export function richCatalog(available, defaultModel) {
       }
       efforts.sort((a, b) => effortRank(a) - effortRank(b));
       const preferred = lane.entries.find(entry => (lane.maxMode ? entry.variant?.isDefaultMaxConfig : entry.variant?.isDefaultNonMaxConfig)) ?? lane.entries[0];
-      const context = lane.maxMode ? details.contextTokenLimitForMaxMode ?? details.contextTokenLimit : details.contextTokenLimit;
+      // A model-level limit can describe MAX capacity even for a non-MAX lane; the lane's explicit
+      // context parameter is what the request sends, so it wins over the model-level fields.
+      const laneContext = contextParameterTokens(lane.dimensions.find(parameter => parameter.id === 'context')?.value);
+      const context = laneContext ?? (lane.maxMode ? details.contextTokenLimitForMaxMode ?? details.contextTokenLimit : details.contextTokenLimit);
       const defaultSlug = text(defaultModel?.modelId);
       models.push({
         id, name: lane.maxMode ? `${baseLabel} Max` : baseLabel,
